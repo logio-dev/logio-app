@@ -2752,7 +2752,983 @@ function CostMemoOverlay({ raw, siteName, onBack }) {
   );
 }
 
-function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo, onSave, onAddSite, onDeleteSite, onRenameSite, onNavigate, onSelectSite, onStatusChange }) {
+// ========== 貼り付け・書き出し（設定・編集の一番下。管理用） ==========
+// Claude（チャット側）が、画面のボタンや入力欄を探さずに、案件・日報・現場経費を入れたり読んだりするための口。
+// JSON の形と、止まる条件・文言は docs/paste-format.md に書く（形を変えたら PASTE_VERSION を上げる）。
+// 保存と計算は画面と同じ関数を通す（日報の行の作り方・案件の保存の中身）。削除はしない。alert / confirm / print は使わない
+const PASTE_VERSION = 1;
+const PASTE_LIMITS = { projects: 10, reports: 40 };
+const DEPT_LABELS = { k1: '工事1課', k2: '環境課' };
+const IN_HOUSE_SHIFT_LABELS = { daytime: '日勤', nighttime: '夜間', nightLoading: '夜間環境課', halfDay: '半日' };
+const OUTSOURCING_SHIFT_LABELS = { daytime: '日勤', nighttime: '夜間' };
+const HAISHI_SHIFT_LABELS = { day: '昼', night: '夜' };
+const HAISHA_LABELS = { self: '自社運搬', env: '環境課配車', ext: 'ワイエム配車' };
+const WASTE_MODE_LABELS = { cost: '産廃処分', revenue: '金属売上', tool: '道具車' };
+const CONTRACT_TYPE_OPTIONS = ['フェイス', '入間緑化'];
+const MANIFEST_TYPE_OPTIONS = ['紙マニフェスト', '電子マニフェスト'];
+const MANIFEST_TRANSPORT_OPTIONS = ['入間緑化', '自社運搬', '奈良商事'];
+const labelKey = (labels, label) => Object.keys(labels).find(k => labels[k] === label);
+const pasteYen = (n) => `¥${formatCurrency(Math.round(Number(n) || 0))}`;
+const pasteMD = (date) => { const m = /^\d{4}-(\d{2})-(\d{2})$/.exec(String(date || '')); return m ? `${parseInt(m[1], 10)}/${parseInt(m[2], 10)}` : String(date || ''); };
+const isDateText = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+const showVal = (v) => (v === '' || v == null ? '（空）' : typeof v === 'string' ? `「${v}」` : JSON.stringify(v));
+// 書き出しにだけ出す参考の項目（先頭が _ ）。貼っても使わない
+const withoutRefKeys = (o) => (isPlainObject(o) ? Object.fromEntries(Object.entries(o).filter(([k]) => !k.startsWith('_') && k !== 'allowNewName')) : o);
+const sameRows = (a, b) => JSON.stringify(canonicalJson((a || []).map(withoutRefKeys))) === JSON.stringify(canonicalJson((b || []).map(withoutRefKeys)));
+const canonicalJson = (v) => (Array.isArray(v) ? v.map(canonicalJson) : isPlainObject(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canonicalJson(v[k])])) : v);
+// 知らないキーがあれば止める（_ で始まる参考の項目はよい）
+const checkKeys = (obj, allowed, where, errors) => {
+  Object.keys(obj).forEach(k => { if (!k.startsWith('_') && !allowed.includes(k)) errors.push(`${where}：知らないキー "${k}" があります（使えるキー：${allowed.join('・')}）`); });
+};
+
+// 入力中の札（site_locks）のうち、時間切れでないもの。貼り付けでは、だれの札でも止める（ログインが同じでも職長が入力中のことがある）
+async function findActiveSiteLock(siteName) {
+  const rows = await sb('site_locks').select(`site_name=eq.${encodeURIComponent(siteName)}`);
+  const active = (Array.isArray(rows) ? rows : []).filter(row => row && !isLockExpired(row));
+  return active.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))[0] || null;
+}
+const describeLock = (lock) => {
+  const d = new Date(lock?.updated_at || '');
+  const when = Number.isNaN(d.getTime()) ? '' : `${d.getMonth() + 1}/${d.getDate()} ${formatLockTime(lock.updated_at)}`;
+  return `${loginDisplayName(lock?.user_name)}のログインで ${when} から日報入力中です（入力中の札は、保存かキャンセルで外れ、外れないときも ${LOCK_EXPIRE_MINUTES} 分で無効になります）`;
+};
+
+// 貼り付けの確認に使う今の DB の中身（現場・案件・日報）と、通してよい名前の一覧
+async function loadPasteContext() {
+  const [sites, pis, reports] = await Promise.all([
+    loadAllRowsForSales('sites', '*', 'created_at.asc'),
+    loadAllRowsForSales('project_info', '*', 'site_name.asc'),
+    loadAllRowsForSales('reports', '*', 'date.asc'),
+  ]);
+  const siteNames = new Set(sites.map(s => String(s?.name ?? '')).filter(Boolean));
+  const byNumber = new Map(); // 工事番号 → project_info の行（2つ以上あれば配列）
+  pis.forEach(p => { const n = String(p?.project_number || '').trim(); if (!n || !siteNames.has(p.site_name)) return; byNumber.set(n, [...(byNumber.get(n) || []), p]); });
+  const set = (list) => new Set(list.map(x => String(x ?? '').trim()).filter(Boolean));
+  const person = set([...MASTER_DATA.inHouseWorkers, ...MASTER_DATA.employees]);
+  const company = set(MASTER_DATA.outsourcingCompanies);
+  const disposal = set([...MASTER_DATA.disposalSites, YM_VENDOR]);
+  const buyer = set([...METAL_BUYERS, ...MASTER_DATA.buyers]);
+  const transport = set(MANIFEST_TRANSPORT_OPTIONS);
+  const manifestDisposal = set(MASTER_DATA.disposalSites);
+  reports.forEach(r => {
+    const wd = r.work_details || {};
+    (wd.inHouseWorkers || []).forEach(w => w?.name && person.add(String(w.name).trim()));
+    (wd.outsourcingLabor || []).forEach(o => o?.company && company.add(String(o.company).trim()));
+    (r.waste_items || []).forEach(w => {
+      if (!w) return;
+      if (w.driver) person.add(String(w.driver).trim());
+      if (w.workerName) person.add(String(w.workerName).trim());
+      if (w.disposalSite) (isScrapWasteRow(w) ? buyer : disposal).add(String(w.disposalSite).trim());
+    });
+    (r.scrap_items || []).forEach(s => s?.buyer && buyer.add(String(s.buyer).trim()));
+  });
+  pis.forEach(p => (Array.isArray(p.manifest_entries) ? p.manifest_entries : []).forEach(m => {
+    if (m?.disposal) { manifestDisposal.add(String(m.disposal).trim()); disposal.add(String(m.disposal).trim()); }
+    if (m?.transport) transport.add(String(m.transport).trim());
+  }));
+  return { sites, pis, reports, byNumber, names: { person, company, disposal, buyer, transport, manifestDisposal } };
+}
+// 工事番号 → 現場（見つからない・2つあるときは errors に書いて null）
+const resolveProjectNumber = (ctx, projectNumber, where, errors) => {
+  const n = String(projectNumber ?? '').trim();
+  if (!n) { errors.push(`${where}：工事番号（projectNumber）を書いてください`); return null; }
+  const hits = ctx.byNumber.get(n) || [];
+  if (hits.length === 0) { errors.push(`${where}：工事番号 ${n} の現場がありません`); return null; }
+  if (hits.length > 1) { errors.push(`${where}：工事番号 ${n} の現場が ${hits.length} つあります（${hits.map(h => h.site_name).join('・')}）。画面で直してから貼ってください`); return null; }
+  return hits[0];
+};
+// 名前を通すか（マスタ・これまでの日報・allowNewName）
+const checkPasteName = (ctx, kind, name, allowNew, where, label, errors, newNames) => {
+  if (!name || ctx.names[kind].has(name)) return;
+  if (allowNew) { newNames.add(name); return; }
+  errors.push(`${where}の${label}${showVal(name)}：マスタにも、これまでの日報にもない名前です。打ち間違いでなければ、その行に "allowNewName": true を書いてください`);
+};
+const checkTime = (v, where, label, errors) => {
+  if (v == null || v === '') return '';
+  if (!MASTER_DATA.workingHoursOptions.includes(v)) errors.push(`${where}の${label}${showVal(v)}：時刻は 00:00〜24:00 の30分きざみ（例 "08:30"）か、空にしてください`);
+  return String(v);
+};
+
+// ---------- 日報: 書き出しの形（貼り付けにそのまま戻せる形） ----------
+const exportInHouseRow = (w) => ({ dept: DEPT_LABELS[w?.dept] ?? (w?.dept || ''), name: w?.name ?? '', shift: IN_HOUSE_SHIFT_LABELS[w?.shift] ?? (w?.shift || ''), start: w?.start || '', end: w?.end || '', amount: w?.amount ?? 0 });
+const exportOutsourcingRow = (o) => ({ company: o?.company ?? '', count: getOutsourcingCount(o), shift: OUTSOURCING_SHIFT_LABELS[o?.shift] ?? (o?.shift || ''), start: o?.start || '', end: o?.end || '', amount: o?.amount ?? 0 });
+const exportVehicleRow = (v) => ({ type: v?.type ?? '', number: v?.number ?? '', amount: v?.amount ?? 0 });
+const exportMachineryRow = (m) => ({ type: m?.type ?? '', unitPrice: m?.unitPrice ?? 0 });
+const exportExpenseRow = (e) => ({ name: e?.name ?? '', amount: e?.amount ?? 0, kubun: e?.kubun || '' });
+const wasteModeOf = (w) => (w?.kind === 'tool' || w?.isToolVehicle === true ? 'tool' : isScrapWasteRow(w) ? 'revenue' : 'cost');
+function exportWasteRow(w) {
+  const kind = detectWasteKind(w || {}); const mode = wasteModeOf(w);
+  const o = { haisha: HAISHA_LABELS[kind], mode: WASTE_MODE_LABELS[mode] };
+  if (mode !== 'tool') Object.assign(o, { disposalSite: w.disposalSite || '', material: w.material || '', quantity: w.quantity ?? 0, unit: w.unit || (mode === 'revenue' ? 'kg' : '㎥'), amount: Math.abs(w.amount || 0) });
+  if (mode === 'cost') o.manifestNumber = w.manifestNumber || '';
+  if (w.volumeM3 != null && w.volumeM3 !== '') o.volumeM3 = w.volumeM3;
+  if (kind === 'self') { Object.assign(o, { workerName: w.workerName || '', workerVType: w.workerVType || '', workerVNumber: w.workerVNumber || '' }); if (w.isOutsource === true) o.outsourceVehicle = true; }
+  if (kind === 'env') Object.assign(o, { driver: w.driver || '' });
+  if (kind === 'env' || kind === 'ext') Object.assign(o, { vType: w.vType || '', vNumber: w.vNumber || '', shift: HAISHI_SHIFT_LABELS[w.haishiShift] ?? (w.haishiShift || ''), haishiAmount: w.haishiAmount || 0 });
+  // 参考（貼っても使わない）
+  Object.assign(o, { _priceSource: w.priceSource || '', _unitPrice: w.unitPrice ?? 0, _priceOverride: w.priceOverride === true, _haishiOverride: w.haishiOverride === true, _isSwap: w.isSwap === true });
+  return o;
+}
+function exportReport(r, projectNumber) {
+  const wd = r.work_details || {};
+  const o = {
+    mode: 'update', id: r.id, updatedAt: r.updated_at || r.created_at || '', projectNumber: projectNumber || '', date: r.date, recorder: r.recorder || '',
+    workContent: wd.workContent || '',
+    inHouseWorkers: (wd.inHouseWorkers || []).map(exportInHouseRow),
+    outsourcingLabor: (wd.outsourcingLabor || []).map(exportOutsourcingRow),
+    vehicles: (wd.vehicles || []).map(exportVehicleRow),
+    machinery: (wd.machinery || []).map(exportMachineryRow),
+    dailyExpenses: (wd.dailyExpenses || []).map(exportExpenseRow),
+    wasteItems: (r.waste_items || []).map(exportWasteRow),
+  };
+  if ((r.scrap_items || []).length) o.scrapItems = r.scrap_items;
+  o.memo = r.memo || '';
+  o._ref = { siteName: r.site_name, dayCost: calcReportDayMoney(reportFromRow(r)).cost, updatedBy: r.updated_by || '', createdAt: r.created_at || '', photoCount: (r.photo_urls || []).length, weather: r.weather || '', workCategory: wd.workCategory || '' };
+  return o;
+}
+
+// ---------- 日報: 貼り付けの行 → 保存する行（画面と同じ関数を通す） ----------
+const IN_HOUSE_KEYS = ['dept', 'name', 'shift', 'start', 'end', 'amount', 'count', 'allowNewName'];
+function pasteInHouseRow(p, where, ctx, errors, newNames) {
+  if (!isPlainObject(p)) { errors.push(`${where}：{ } で書いてください`); return null; }
+  checkKeys(p, IN_HOUSE_KEYS, where, errors);
+  const dept = p.dept == null || p.dept === '' ? 'k1' : labelKey(DEPT_LABELS, p.dept);
+  if (!dept) errors.push(`${where}の課${showVal(p.dept)}：「工事1課」か「環境課」にしてください`);
+  const name = String(p.name ?? '').trim();
+  if (!name) errors.push(`${where}：名前（name）を書いてください`);
+  checkPasteName(ctx, 'person', name, p.allowNewName === true, where, '名前', errors, newNames);
+  const shift = labelKey(IN_HOUSE_SHIFT_LABELS, p.shift ?? '日勤');
+  if (!shift) errors.push(`${where}の区分${showVal(p.shift)}：「日勤」「夜間」「夜間環境課」「半日」のどれかにしてください`);
+  const start = checkTime(p.start, where, '開始', errors), end = checkTime(p.end, where, '終了', errors);
+  if (!dept || !name || !shift) return null;
+  const row = makeInHouseWorkerRow({ name, start, end, shift, dept });
+  if (p.amount != null && Number(p.amount) !== row.amount) errors.push(`${where}：自社人工の金額は書けません（${p.shift ?? '日勤'}は ${pasteYen(row.amount)} に決まります）`);
+  if (p.count != null && Number(p.count) !== row.count) errors.push(`${where}：自社人工の人数は書けません（${p.shift ?? '日勤'}は ${row.count} 人）`);
+  return row;
+}
+const OUTSOURCING_KEYS = ['company', 'count', 'shift', 'start', 'end', 'amount', 'allowNewName'];
+function pasteOutsourcingRow(p, where, ctx, errors, newNames) {
+  if (!isPlainObject(p)) { errors.push(`${where}：{ } で書いてください`); return null; }
+  checkKeys(p, OUTSOURCING_KEYS, where, errors);
+  const company = String(p.company ?? '').trim();
+  if (!company) errors.push(`${where}：会社名（company）を書いてください`);
+  checkPasteName(ctx, 'company', company, p.allowNewName === true, where, '会社名', errors, newNames);
+  const count = Number(p.count);
+  if (!isNum(p.count) || !(count > 0)) errors.push(`${where}の人数${showVal(p.count)}：0 より大きい数で書いてください（例 2、1.5）`);
+  const shift = labelKey(OUTSOURCING_SHIFT_LABELS, p.shift ?? '日勤');
+  if (!shift) errors.push(`${where}の区分${showVal(p.shift)}：「日勤」か「夜間」にしてください`);
+  const start = checkTime(p.start, where, '開始', errors), end = checkTime(p.end, where, '終了', errors);
+  if (!company || !(count > 0) || !shift) return null;
+  const row = makeOutsourcingRow({ company, count: String(count), shift, start, end });
+  if (p.amount != null && Number(p.amount) !== row.amount) errors.push(`${where}：外注人工の金額は書けません（${p.shift ?? '日勤'} ${count}人は ${pasteYen(row.amount)} に決まります）`);
+  return row;
+}
+function pasteVehicleRow(p, where, ctx, errors) {
+  if (!isPlainObject(p)) { errors.push(`${where}：{ } で書いてください`); return null; }
+  checkKeys(p, ['type', 'number', 'amount'], where, errors);
+  if (!MASTER_DATA.vehicles.includes(p.type)) { errors.push(`${where}の車種${showVal(p.type)}：画面の車種（${MASTER_DATA.vehicles.join('・')}）から選んでください`); return null; }
+  const row = makeVehicleRow({ type: p.type, number: String(p.number ?? '') });
+  if (p.amount != null && Number(p.amount) !== row.amount) errors.push(`${where}：車両費は書けません（${p.type} は ${pasteYen(row.amount)}）`);
+  return row;
+}
+function pasteMachineryRow(p, where, ctx, errors) {
+  if (!isPlainObject(p)) { errors.push(`${where}：{ } で書いてください`); return null; }
+  checkKeys(p, ['type', 'unitPrice'], where, errors);
+  const type = String(p.type ?? '').trim();
+  if (!type) errors.push(`${where}：重機の種類（type）を書いてください`);
+  if (!isNum(p.unitPrice) || p.unitPrice < 0) errors.push(`${where}の金額${showVal(p.unitPrice)}：0 以上の数で書いてください`);
+  return type && isNum(p.unitPrice) ? makeMachineryRow({ type, price: String(p.unitPrice) }) : null;
+}
+function pasteExpenseRow(p, where, ctx, errors) {
+  if (!isPlainObject(p)) { errors.push(`${where}：{ } で書いてください`); return null; }
+  checkKeys(p, ['name', 'amount', 'kubun'], where, errors);
+  const name = String(p.name ?? '').trim();
+  if (!name) errors.push(`${where}：項目名（name）を書いてください`);
+  if (!isNum(p.amount)) errors.push(`${where}の金額${showVal(p.amount)}：数で書いてください`);
+  if (p.kubun != null && p.kubun !== '' && !COST_KUBUN.includes(p.kubun)) errors.push(`${where}の区分${showVal(p.kubun)}：「${COST_KUBUN.join('」「')}」か空にしてください`);
+  return name && isNum(p.amount) ? makeExpenseRow({ name, amt: String(p.amount) }, COST_KUBUN.includes(p.kubun) ? p.kubun : '', null) : null;
+}
+
+const WASTE_KEYS = ['haisha', 'mode', 'disposalSite', 'material', 'quantity', 'unit', 'amount', 'manifestNumber', 'volumeM3', 'workerName', 'workerVType', 'workerVNumber', 'outsourceVehicle', 'driver', 'vType', 'vNumber', 'shift', 'haishiAmount', 'allowNewName'];
+// 貼り付けの産廃の行 → 画面の入力欄（フォーム）。画面で 処分先 → 種類 → 数量 → 処分費 の順に入れたときと同じ関数を通す。
+// base: update で書き換える元の行（新しい行は null）。元の行は画面で行をタップしたときと同じに入力欄へ戻してから変える
+function pasteWasteForm(p, base, where, ctx, priceMaps, errors, newNames) {
+  if (!isPlainObject(p)) { errors.push(`${where}：{ } で書いてください`); return null; }
+  checkKeys(p, WASTE_KEYS, where, errors);
+  const before = errors.length;
+  const tab = labelKey(HAISHA_LABELS, p.haisha);
+  if (!tab) errors.push(`${where}の haisha${showVal(p.haisha)}：「自社運搬」「環境課配車」「ワイエム配車」のどれかにしてください`);
+  const mode = labelKey(WASTE_MODE_LABELS, p.mode ?? '産廃処分');
+  if (!mode) errors.push(`${where}の mode${showVal(p.mode)}：「産廃処分」「金属売上」「道具車」のどれかにしてください`);
+  if (mode === 'tool' && tab && tab !== 'self') errors.push(`${where}：道具車は「自社運搬」だけで使えます`);
+  if (!tab || !mode || errors.length > before) return null;
+  const allowNew = p.allowNewName === true;
+  const has = k => p[k] != null && p[k] !== '';
+  // 配車の種類ごとに使わない項目
+  const notFor = { self: ['driver', 'vType', 'vNumber', 'shift', 'haishiAmount'], env: ['workerName', 'workerVType', 'workerVNumber', 'outsourceVehicle'], ext: ['driver', 'workerName', 'workerVType', 'workerVNumber', 'outsourceVehicle'] }[tab];
+  notFor.forEach(k => { if (has(k) && !(k === 'haishiAmount' && Number(p[k]) === 0)) errors.push(`${where}：${p.haisha}では "${k}" は使いません`); });
+  if (mode === 'tool') ['disposalSite', 'material', 'quantity', 'amount', 'manifestNumber'].forEach(k => { if (has(k) && !(k === 'quantity' && Number(p[k]) === 0) && !(k === 'amount' && Number(p[k]) === 0)) errors.push(`${where}：道具車では "${k}" は使いません`); });
+  if (mode === 'revenue' && has('manifestNumber')) errors.push(`${where}：金属売上では manifestNumber は使いません`);
+  // 元の行と同じ配車の種類・区分なら、元の行を入力欄に戻してから変える（画面で行をタップして直すのと同じ）
+  const sameAsBase = !!base && detectWasteKind(base) === tab && wasteModeOf(base) === mode;
+  let form = sameAsBase ? wasteRowToForm(base, priceMaps) : blankWasteForm(tab, mode);
+  let isOther = false;
+  if (mode !== 'tool') {
+    const disposal = String(p.disposalSite ?? '').trim();
+    const material = String(p.material ?? '').trim();
+    if (!disposal) errors.push(`${where}：${mode === 'revenue' ? '買取業者' : '処分先'}（disposalSite）を書いてください`);
+    if (!material) errors.push(`${where}：種類（material）を書いてください`);
+    if (!isNum(p.quantity) || !(p.quantity > 0)) errors.push(`${where}の数量${showVal(p.quantity)}：0 より大きい数で書いてください`);
+    if (errors.length > before) return null;
+    // 処分先
+    if (mode === 'revenue') {
+      checkPasteName(ctx, 'buyer', disposal, allowNew, where, '買取業者', errors, newNames);
+      form = { ...form, disposal };
+    } else {
+      if (!priceVendorForDisposal(disposal)) checkPasteName(ctx, 'disposal', disposal, allowNew, where, '処分先', errors, newNames);
+      if (disposal !== form.disposal) form = changeWasteDisposal(form, disposal, priceMaps);
+    }
+    // 種類（単価表のある処分先では、表にない品名は「その他（直接入力）」）
+    const map = mode === 'cost' ? masterMapFor(form.disposal, priceMaps) : null;
+    if (map && map.has(material)) {
+      if (form.type !== material || form.typeCustom) form = selectWasteType(form, material, priceMaps);
+    } else if (map) {
+      isOther = true;
+      if (!form.typeCustom || form.type !== material) form = { ...selectWasteType(form, WASTE_TYPE_OTHER, priceMaps), type: material };
+    } else if (form.type !== material) {
+      form = { ...form, type: material };
+    }
+    // 単位（単価表の品目は単価表の単位、金属売上は kg）
+    const masterRowNow = mode === 'cost' ? getMasterRow(form, priceMaps) : null;
+    if (masterRowNow) {
+      const unitAfter = masterRowNow.unit || form.unit;
+      if (has('unit') && p.unit !== unitAfter) errors.push(`${where}の単位${showVal(p.unit)}：${material} は単価表の単位「${unitAfter}」です`);
+    } else if (mode === 'revenue') {
+      if (has('unit') && p.unit !== 'kg') errors.push(`${where}の単位${showVal(p.unit)}：金属売上は kg です`);
+    } else if (has('unit')) {
+      if (!WASTE_UNIT_OPTIONS.includes(p.unit) && p.unit !== form.unit) errors.push(`${where}の単位${showVal(p.unit)}：「${WASTE_UNIT_OPTIONS.join('」「')}」のどれかにしてください`);
+      else form = { ...form, unit: p.unit };
+    }
+    // 数量
+    const qtyText = String(p.quantity);
+    if (qtyText !== form.qty) form = mode === 'revenue' ? { ...form, qty: qtyText } : changeWasteQty(form, qtyText, priceMaps);
+    // 処分費（売上金額）。書いた金額が元の行と同じなら「書いていない」とみなす（数量を変えたら自動で計算し直す）
+    const amountGiven = has('amount') && !(base && sameAsBase && isNum(p.amount) && p.amount === Math.abs(base.amount || 0));
+    if (has('amount') && (!isNum(p.amount) || p.amount < 0)) errors.push(`${where}の金額${showVal(p.amount)}：0 以上の数で書いてください（金属売上もプラスで書きます）`);
+    const masterRow = mode === 'cost' ? getMasterRow(form, priceMaps) : null;
+    if (amountGiven && isNum(p.amount)) {
+      if (!masterRow || String(p.amount) !== String(form.price)) form = changeWastePrice(form, String(p.amount));
+    } else if (!masterRow && !has('amount') && !(base && sameAsBase)) {
+      errors.push(`${where}：${mode === 'revenue' ? '売上金額' : '処分費'}（amount）を書いてください（${isOther ? `単価表にない品目なので「その他（直接入力）」になり、金額は手入力です` : mode === 'revenue' ? '金属売上は手入力です' : '単価表のない処分先は手入力です'}）`);
+    }
+    // マニフェストNo.
+    if (mode === 'cost' && p.manifestNumber != null) form = { ...form, manifest: String(p.manifestNumber) };
+  }
+  if (p.volumeM3 != null && p.volumeM3 !== '') { if (!isNum(p.volumeM3) || p.volumeM3 < 0) errors.push(`${where}の volumeM3${showVal(p.volumeM3)}：0 以上の数で書いてください`); else form = { ...form, volumeM3: String(p.volumeM3) }; }
+  else if (p.volumeM3 === '' || (p.volumeM3 === undefined && !sameAsBase)) form = { ...form, volumeM3: '' };
+  const vehicleOk = (key, label) => { if (has(key) && !MASTER_DATA.vehicles.includes(p[key])) errors.push(`${where}の${label}${showVal(p[key])}：画面の車種（${MASTER_DATA.vehicles.join('・')}）から選んでください`); };
+  let dept = 'k1';
+  if (tab === 'self') {
+    vehicleOk('workerVType', '車種');
+    if (p.outsourceVehicle === true) { dept = 'out'; if (has('workerName')) errors.push(`${where}：外注車（outsourceVehicle）では担当者（workerName）は書きません`); }
+    const workerName = String(p.workerName ?? '').trim();
+    if (dept !== 'out') checkPasteName(ctx, 'person', workerName, allowNew, where, '担当者', errors, newNames);
+    form = { ...form, workerName: dept === 'out' ? '' : workerName, workerVType: p.workerVType || '', workerVNumber: String(p.workerVNumber ?? '') };
+    if (mode === 'tool' && !form.workerVType) errors.push(`${where}：道具車は車種（workerVType）を書いてください`);
+  } else {
+    vehicleOk('vType', '車種');
+    const shift = has('shift') ? labelKey(HAISHI_SHIFT_LABELS, p.shift) : '';
+    if (has('shift') && !shift) errors.push(`${where}の配車${showVal(p.shift)}：「昼」か「夜」にしてください`);
+    form = { ...form, vType: p.vType || '', vNumber: String(p.vNumber ?? ''), haishiShift: shift || (sameAsBase && !has('shift') && p.shift === undefined ? form.haishiShift : '') };
+    if (tab === 'env') {
+      const driver = String(p.driver ?? '').trim();
+      if (!driver) errors.push(`${where}：環境課配車は運転者（driver）を書いてください`);
+      checkPasteName(ctx, 'person', driver, allowNew, where, '運転者', errors, newNames);
+      form = { ...form, driver };
+    }
+    if (has('haishiAmount') && (!isNum(p.haishiAmount) || p.haishiAmount < 0)) errors.push(`${where}の配車費${showVal(p.haishiAmount)}：0 以上の数で書いてください`);
+  }
+  // 配車費を書いたか（update で元の行と同じ金額なら「書いていない」とみなす）
+  const haishiGiven = tab !== 'self' && has('haishiAmount') && isNum(p.haishiAmount) && !(base && sameAsBase && p.haishiAmount === (base.haishiAmount || 0));
+  return { form, tab, mode, dept, isOther, haishiGiven, haishiWant: haishiGiven ? p.haishiAmount : null };
+}
+// 産廃の行をつくる関数（画面の「＋ 追加する」「この内容で上書き」と同じ）
+const applyWastePasteForm = (list, scrapItems, f, editingIdx) => {
+  const ctx = { wasteItems: list, scrapItems, form: f.form, mode: f.mode, editingIdx, editingScrapIdx: null, dept: f.dept };
+  return f.tab === 'env' ? applyEnvWasteForm(ctx) : f.tab === 'ext' ? applyExtWasteForm(ctx) : applySelfWasteForm(ctx);
+};
+// 例外金額（ワイエム配車の配車費を手で入れた）の入力欄
+const withHaishiOverride = (f, amount) => ({ ...f, form: { ...f.form, haishiOverride: true, haishiPrice: String(amount), haishiShift: '' } });
+
+// 産廃の行を並べる。stored: update の元の行（新規は []）、pasted: 貼った行、forms: pasteWasteForm の結果（変わらない行は null）
+//  新規: 上から順に「＋ 追加する」。update: 変わった行は「この内容で上書き」、減った行は削除、増えた行は「＋ 追加する」（画面の編集と同じ）
+function buildWasteItems(stored, pastedLen, forms, scrapItems) {
+  // 乗換の印は、変わる行だけ付け直す（印の無い行に印を足したりはしない）
+  let list = normalizeSwapFlags(stored);
+  const failed = [];
+  for (let i = 0; i < Math.min(stored.length, pastedLen); i++) {
+    if (!forms[i]) continue;
+    const next = applyWastePasteForm(list, scrapItems, forms[i], i);
+    if (!next) failed.push(i); else list = next;
+  }
+  for (let j = stored.length - 1; j >= pastedLen; j--) list = normalizeSwapFlags(normalizeHaishiAmounts(list.filter((_, k) => k !== j)));
+  for (let i = stored.length; i < pastedLen; i++) {
+    const next = applyWastePasteForm(list, scrapItems, forms[i], null);
+    if (!next) failed.push(i); else list = next;
+  }
+  return { list, failed };
+}
+// 配車費を書いた行は、計算と同じならそのまま。違えば ワイエム配車は例外金額にし直す（環境課配車は止める）
+function buildWasteWithHaishi(stored, pasted, forms, scrapItems, where, errors) {
+  let fs = forms.slice();
+  for (let pass = 0; pass < 4; pass++) {
+    const { list, failed } = buildWasteItems(stored, pasted.length, fs, scrapItems);
+    if (failed.length) { failed.forEach(i => errors.push(`${where}の wasteItems ${i + 1}行目：入力が足りないため行を作れません（環境課配車は運転者と、昼・夜か同じ車両の前の行が要ります。ワイエム配車は昼・夜か、同じマニフェストNo.・車両の前の行が要ります）`)); return null; }
+    let changed = false;
+    fs.forEach((f, i) => {
+      if (!f || !f.haishiGiven || list[i]?.haishiAmount === f.haishiWant) return;
+      if (f.tab === 'env') { errors.push(`${where}の wasteItems ${i + 1}行目：環境課配車の配車費は書けません（この行は ${pasteYen(list[i]?.haishiAmount)} に決まります。画面にも例外金額はありません）`); return; }
+      if (f.form.haishiOverride && f.form.haishiPrice === String(f.haishiWant)) return;
+      fs[i] = withHaishiOverride(f, f.haishiWant); changed = true;
+    });
+    if (errors.length) return null;
+    if (!changed) return list;
+  }
+  errors.push(`${where}：配車費を決められませんでした`);
+  return null;
+}
+
+// ---------- 日報の貼り付け：読み込み（確認） ----------
+const REPORT_ARRAY_FIELDS = {
+  inHouseWorkers: { label: '自社人工', parse: pasteInHouseRow, exp: exportInHouseRow, desc: r => `${r.name} ${r.shift} ${pasteYen(r.amount)}` },
+  outsourcingLabor: { label: '外注人工', parse: pasteOutsourcingRow, exp: exportOutsourcingRow, desc: r => `${r.company} ${r.count}人 ${r.shift} ${pasteYen(r.amount)}` },
+  vehicles: { label: '車両', parse: pasteVehicleRow, exp: exportVehicleRow, desc: r => `${r.type} ${r.number} ${pasteYen(r.amount)}` },
+  machinery: { label: '重機', parse: pasteMachineryRow, exp: exportMachineryRow, desc: r => `${r.type} ${pasteYen(r.unitPrice)}` },
+  dailyExpenses: { label: '経費', parse: pasteExpenseRow, exp: exportExpenseRow, desc: r => `${r.name} ${pasteYen(r.amount)}（${r.kubun || '区分なし'}）` },
+};
+const REPORT_NEW_KEYS = ['mode', 'projectNumber', 'date', 'recorder', 'allowSameDay', 'workContent', ...Object.keys(REPORT_ARRAY_FIELDS), 'wasteItems', 'memo'];
+const REPORT_UPDATE_KEYS = ['mode', 'id', 'updatedAt', 'projectNumber', 'date', 'recorder', 'workContent', ...Object.keys(REPORT_ARRAY_FIELDS), 'wasteItems', 'scrapItems', 'memo'];
+const describeWasteRow = (w) => {
+  if (!w) return '（なし）';
+  const e = exportWasteRow(w);
+  if (e.mode === '道具車') return `[自社運搬/道具車] ${e.workerName} ${e.workerVType} ${e.workerVNumber}`.trim();
+  const price = e.mode === '金属売上' ? `売上 ${pasteYen(e.amount)}` : `${pasteYen(e.amount)}${w.priceSource === 'master' ? (w.priceOverride ? '（手で修正）' : '（単価表）') : '（手入力）'}`;
+  const haishi = e.haisha === '自社運搬' ? '' : `・配車費 ${pasteYen(e.haishiAmount)}${w.haishiOverride ? '（例外金額）' : ''}`;
+  return `[${e.haisha}${e.mode === '産廃処分' ? '' : '/' + e.mode}] ${e.disposalSite} ${e.material} ${e.quantity}${e.unit} ${price}${haishi}${w.isSwap ? '（乗換）' : ''}`;
+};
+const describeReportTotals = (data) => {
+  const wd = data.workDetails || {}; const waste = data.wasteItems || [];
+  const disposal = waste.reduce((s, w) => s + Math.max(toYen(w?.amount), 0), 0);
+  const haishi = sumYen(waste, 'haishiAmount');
+  const outs = (wd.outsourcingLabor || []).map(o => `${o.company} ${getOutsourcingCount(o)}人`).join('・');
+  return `自社 ${(wd.inHouseWorkers || []).length}人・外注 ${outs || 'なし'}／重機 ${(wd.machinery || []).length}・経費 ${(wd.dailyExpenses || []).length}／産廃 ${waste.length}行 処分費 ${pasteYen(disposal)}・配車費 ${pasteYen(haishi)}／日計 ${pasteYen(calcReportDayMoney(data).cost)}`;
+};
+const sameTime = (a, b) => { const x = Date.parse(a || ''), y = Date.parse(b || ''); return Number.isFinite(x) && Number.isFinite(y) ? x === y : String(a || '') === String(b || ''); };
+const reportUpdatedAt = (r) => r?.updated_at || r?.created_at || '';
+// 中身が同じ日報か（二重登録を防ぐ）
+const sameReportContent = (row, data) => JSON.stringify(canonicalJson({ r: row.recorder || '', w: row.work_details || {}, x: row.waste_items || [] })) === JSON.stringify(canonicalJson({ r: data.recorder || '', w: data.workDetails || {}, x: data.wasteItems || [] }));
+
+async function prepareReportPaste(value, priceMaps) {
+  const errors = [];
+  checkKeys(value, ['version', 'reports'], 'いちばん外側', errors);
+  const list = value.reports;
+  if (!Array.isArray(list) || list.length === 0) return { ok: false, errors: [...errors, '"reports": [ … ] に日報を1件以上書いてください'] };
+  if (list.length > PASTE_LIMITS.reports) return { ok: false, errors: [`日報は1回に ${PASTE_LIMITS.reports} 件までです（${list.length} 件あります）。分けて貼ってください`] };
+  const ctx = await loadPasteContext();
+  const items = []; const newNames = new Set(); const batchDays = new Map(); const batchIds = new Set();
+  for (let k = 0; k < list.length; k++) {
+    const r = list[k]; let where = `日報 ${k + 1}件目`;
+    if (!isPlainObject(r)) { errors.push(`${where}：{ } で書いてください`); continue; }
+    if (r.mode !== 'new' && r.mode !== 'update') { errors.push(`${where}の mode${showVal(r.mode)}："new"（新規）か "update"（修正）にしてください`); continue; }
+    const before = errors.length;
+    checkKeys(r, r.mode === 'new' ? REPORT_NEW_KEYS : REPORT_UPDATE_KEYS, where, errors);
+    ['workContent', 'memo'].forEach(key => { if (r[key] != null && typeof r[key] !== 'string') errors.push(`${where}の ${key}：文字で書いてください`); });
+    [...Object.keys(REPORT_ARRAY_FIELDS), 'wasteItems', 'scrapItems'].forEach(key => { if (r[key] != null && !Array.isArray(r[key])) errors.push(`${where}の ${key}：[ ] で書いてください`); });
+    let stored = null, pi = null;
+    if (r.mode === 'new') {
+      pi = resolveProjectNumber(ctx, r.projectNumber, where, errors);
+      if (!isDateText(r.date)) errors.push(`${where}の作業日（date）${showVal(r.date)}：「2026-11-21」の形で書いてください`);
+      if (!MASTER_DATA.employees.includes(r.recorder)) errors.push(`${where}の記入者（recorder）${showVal(r.recorder)}：画面の記入者（${MASTER_DATA.employees.join('・')}）から選んでください`);
+    } else {
+      stored = ctx.reports.find(x => String(x.id) === String(r.id ?? ''));
+      if (!stored) { errors.push(`${where}：id ${showVal(r.id)} の日報がありません（書き出しで id を確かめてください）`); continue; }
+      if (batchIds.has(String(stored.id))) errors.push(`${where}：同じ日報（id ${stored.id}）を2回書いています`);
+      batchIds.add(String(stored.id));
+      pi = ctx.pis.find(p => p.site_name === stored.site_name) || { site_name: stored.site_name, project_number: '' };
+      if (!r.updatedAt) errors.push(`${where}：書き出したときの updatedAt を書いてください（別の人の修正を上書きしないため）`);
+      else if (!sameTime(r.updatedAt, reportUpdatedAt(stored))) errors.push(`${where}：書き出した後に、別の人が直しています（今の更新日時 ${reportUpdatedAt(stored)}・更新者 ${stored.updated_by || '不明'}）。もう一度書き出してから直してください`);
+      if (r.projectNumber != null && String(r.projectNumber).trim() !== String(pi.project_number || '')) errors.push(`${where}：この日報は ${pi.project_number || '工事番号なし'}（${stored.site_name}）の日報です。現場の付け替えはできません`);
+      if (r.date != null && r.date !== stored.date) errors.push(`${where}：作業日は変えられません（${stored.date} → ${r.date}）。作業日の直しは画面で行ってください`);
+      if (r.recorder != null && r.recorder !== stored.recorder && !MASTER_DATA.employees.includes(r.recorder)) errors.push(`${where}の記入者（recorder）${showVal(r.recorder)}：画面の記入者から選んでください`);
+    }
+    if (!pi || errors.length > before) continue;
+    const siteName = pi.site_name; const date = r.mode === 'new' ? r.date : stored.date;
+    where = `日報 ${k + 1}件目（${pi.project_number || '工事番号なし'} ${siteName} ${pasteMD(date)}）`;
+    // ---- 作業の中身
+    const wdBase = stored ? { ...(stored.work_details || { workCategory: '', workContent: '', inHouseWorkers: [], outsourcingLabor: [], vehicles: [], machinery: [], envItems: [], extItems: [], costItems: [], dailyExpenses: [] }) } : { workCategory: '', workContent: '', inHouseWorkers: [], outsourcingLabor: [], vehicles: [], machinery: [], envItems: [], extItems: [], costItems: [], dailyExpenses: [] };
+    delete wdBase._expName; delete wdBase._expAmt; // 経費の入力途中の値（画面の編集でも保存し直すと消える）
+    const wd = { ...wdBase }; const changes = []; const rowNew = new Set();
+    if (r.workContent != null && r.workContent !== (wdBase.workContent || '')) { wd.workContent = r.workContent; if (stored) changes.push(`施工内容：${showVal(wdBase.workContent || '')} → ${showVal(r.workContent)}`); }
+    Object.entries(REPORT_ARRAY_FIELDS).forEach(([key, def]) => {
+      if (!Array.isArray(r[key])) return;
+      const old = wdBase[key] || []; const oldExp = old.map(def.exp);
+      if (stored && sameRows(r[key], oldExp)) return; // 変わっていない
+      const rows = r[key].map((p, i) => (stored && i < old.length && sameRows([p], [oldExp[i]]) ? old[i] : def.parse(p, `${where}の ${key} ${i + 1}行目`, ctx, errors, rowNew)));
+      if (rows.some(x => !x)) return;
+      wd[key] = rows;
+      if (stored) {
+        const n = Math.max(old.length, rows.length);
+        for (let i = 0; i < n; i++) {
+          const a = i < old.length ? def.desc(def.exp(old[i])) : '（なし）', b = i < rows.length ? def.desc(def.exp(rows[i])) : '（なし）';
+          if (a !== b) changes.push(`${def.label} ${i + 1}行目：${a} → ${b}`);
+        }
+      }
+    });
+    // ---- 産廃
+    const storedWaste = stored ? (stored.waste_items || []) : [];
+    const scrapItems = stored ? (stored.scrap_items || []) : [];
+    let wasteItems = storedWaste;
+    if (Array.isArray(r.wasteItems) && !(stored && sameRows(r.wasteItems, storedWaste.map(exportWasteRow)))) {
+      const forms = r.wasteItems.map((p, i) => (stored && i < storedWaste.length && sameRows([p], [exportWasteRow(storedWaste[i])]) ? null : pasteWasteForm(p, i < storedWaste.length ? storedWaste[i] : null, `${where}の wasteItems ${i + 1}行目`, ctx, priceMaps, errors, rowNew)));
+      if (errors.length === before && !forms.some((f, i) => f === null && !(stored && i < storedWaste.length))) {
+        const built = buildWasteWithHaishi(storedWaste, r.wasteItems, forms, scrapItems, where, errors);
+        if (built) wasteItems = built;
+      }
+      if (stored && errors.length === before) {
+        const n = Math.max(storedWaste.length, wasteItems.length);
+        for (let i = 0; i < n; i++) { const a = describeWasteRow(storedWaste[i]), b = describeWasteRow(wasteItems[i]); if (a !== b) changes.push(`産廃 ${i + 1}行目：${a} → ${b}`); }
+      }
+    }
+    let scrapOut = scrapItems;
+    if (Array.isArray(r.scrapItems)) {
+      if (r.scrapItems.length === 0 && scrapItems.length) { scrapOut = []; changes.push(`古い形の金属売上（scrapItems）${scrapItems.length}行：消して wasteItems の金属売上に入れ直す`); }
+      else if (JSON.stringify(canonicalJson(r.scrapItems)) !== JSON.stringify(canonicalJson(scrapItems))) errors.push(`${where}：scrapItems（古い形の金属売上）は直せません。直すときは [] にして、wasteItems に "mode": "金属売上" の行として書いてください`);
+    } else if (r.mode === 'new' && r.scrapItems != null) errors.push(`${where}：新規では scrapItems は使いません（金属売上は wasteItems に "mode": "金属売上" で書きます）`);
+    const recorder = r.mode === 'new' ? r.recorder : (r.recorder ?? stored.recorder ?? '');
+    if (stored && recorder !== (stored.recorder || '')) changes.push(`記入者：${showVal(stored.recorder || '')} → ${showVal(recorder)}`);
+    const memo = r.memo != null ? r.memo : (stored ? stored.memo || '' : '');
+    if (stored && memo !== (stored.memo || '')) changes.push(`メモ：${showVal(stored.memo || '')} → ${showVal(memo)}`);
+    if (errors.length > before) continue;
+    const data = { date, weather: stored ? stored.weather || '' : '', recorder, customRecorder: '', workDetails: wd, wasteItems, scrapItems: scrapOut, photoUrls: stored ? stored.photo_urls || [] : [], memo };
+    // ---- 同じ日・入力中
+    if (r.mode === 'new') {
+      const dayKey = `${siteName}|${date}`;
+      const sameDay = ctx.reports.filter(x => x.site_name === siteName && x.date === date);
+      if (sameDay.some(x => sameReportContent(x, data))) errors.push(`${where}：同じ中身の日報がもうあります（二重に入るのを防ぐため止めました）`);
+      else if ((sameDay.length || batchDays.has(dayKey)) && r.allowSameDay !== true) errors.push(`${where}：同じ日の日報があります（記入者：${[...sameDay.map(x => x.recorder || '不明'), ...(batchDays.get(dayKey) || [])].join('・')}）。昼と夜など別の日報として足すときは "allowSameDay": true を書いてください`);
+      batchDays.set(dayKey, [...(batchDays.get(dayKey) || []), `${recorder}（この貼り付け）`]);
+    }
+    const noChange = !!stored && changes.length === 0;
+    if (!noChange) { const lock = await findActiveSiteLock(siteName); if (lock) errors.push(`${where}：入力中のため止めました。${describeLock(lock)}`); }
+    rowNew.forEach(n => newNames.add(n));
+    const dayBefore = stored ? calcReportDayMoney(reportFromRow(stored)).cost : 0; const dayAfter = calcReportDayMoney(data).cost;
+    if (stored && !noChange && dayBefore !== dayAfter) changes.push(`日計：${pasteYen(dayBefore)} → ${pasteYen(dayAfter)}`);
+    items.push({ mode: r.mode, siteName, projectNumber: pi.project_number || '', date, stored, data, noChange, allowSameDay: r.allowSameDay === true,
+      label: `${pi.project_number || '工事番号なし'} ${siteName} ${pasteMD(date)}`,
+      summary: r.mode === 'new' ? `新規 ${pi.project_number} ${siteName} ${pasteMD(date)} 記入者 ${recorder}／${describeReportTotals(data)}` : noChange ? `更新 ${pi.project_number} ${siteName} ${pasteMD(date)}：変更なし（保存しません）` : `更新 ${pi.project_number} ${siteName} ${pasteMD(date)}（記入者 ${recorder}）\n  ・${changes.join('\n  ・')}` });
+  }
+  if (errors.length) return { ok: false, errors };
+  const nNew = items.filter(x => x.mode === 'new').length, nUp = items.filter(x => x.mode === 'update' && !x.noChange).length, nSame = items.filter(x => x.noChange).length;
+  const head = [nNew && `新規 ${nNew}件`, nUp && `修正 ${nUp}件`, nSame && `変更なし ${nSame}件`].filter(Boolean).join('・');
+  return { ok: true, items, head, lines: items.map(x => x.summary), newNames: [...newNames], siteNames: [...new Set(items.map(x => x.siteName))] };
+}
+
+// ---------- 日報の貼り付け：保存（1件ずつ。途中で失敗したら、そこで止めて残りは保存しない） ----------
+async function saveReportPaste(prep, userId) {
+  const saved = [], failed = [], notTried = [], skipped = [];
+  let stop = false;
+  for (const it of prep.items) {
+    if (stop) { notTried.push(it.label); continue; }
+    if (it.noChange) { skipped.push(it.label); continue; }
+    try {
+      const lock = await findActiveSiteLock(it.siteName);
+      if (lock) throw new Error(`入力中のため止めました。${describeLock(lock)}`);
+      const now = new Date().toISOString();
+      if (it.mode === 'new') {
+        // 保存の直前にもう一度、同じ日の日報を確かめる（途中で切れて貼り直したときに二重に入らないように）
+        const sameDay = await sb('reports').select(`site_name=eq.${encodeURIComponent(it.siteName)}&date=eq.${it.date}`);
+        if (!Array.isArray(sameDay)) throw new Error('日報を読み込めませんでした');
+        if (sameDay.some(x => sameReportContent(x, it.data))) throw new Error('同じ中身の日報がもうあります（二重に入るのを防ぐため保存していません）');
+        if (sameDay.length && !it.allowSameDay) throw new Error(`同じ日の日報があります（記入者：${sameDay.map(x => x.recorder || '不明').join('・')}）`);
+        const { result } = await saveDroppingMissingColumns(buildReportInsertPayload(it.siteName, it.data, userId, now), p => sb('reports').insertOrThrow(p), c => REPORT_DROPPABLE_COLUMNS.includes(c));
+        saved.push(`${it.label}（新規${Array.isArray(result) && result[0]?.id ? ` id ${result[0].id}` : ''}）`);
+      } else {
+        const cur = await sb('reports').select(`id=eq.${encodeURIComponent(it.stored.id)}`);
+        if (!Array.isArray(cur) || !cur[0]) throw new Error('日報が見つかりません（削除された可能性があります）');
+        if (!sameTime(reportUpdatedAt(cur[0]), reportUpdatedAt(it.stored))) throw new Error(`書き出した後に、別の人が直しています（今の更新日時 ${reportUpdatedAt(cur[0])}）`);
+        // 読んだときから変わっていないときだけ書く（updated_at で確かめる）
+        const guard = it.stored.updated_at ? `updated_at=eq.${encodeURIComponent(it.stored.updated_at)}` : 'updated_at=is.null';
+        const { result } = await saveDroppingMissingColumns(buildReportUpdatePayload(it.data, userId, now), p => sb('reports').updateOrThrow(p, `id=eq.${encodeURIComponent(it.stored.id)}&${guard}`), c => REPORT_DROPPABLE_COLUMNS.includes(c));
+        if (Array.isArray(result) && result.length === 0) throw new Error('保存の直前に、別の人が直しました（保存していません）');
+        saved.push(`${it.label}（修正）`);
+      }
+    } catch (e) {
+      failed.push(`${it.label}：${e?.message || e}`); stop = true;
+    }
+  }
+  return { saved, failed, notTried, skipped };
+}
+
+// ---------- 案件の貼り付け ----------
+const PROJECT_TEXT_FIELDS = ['client', 'invoiceRecipient', 'workLocation', 'siteManager', 'siteUseType', 'workCondition'];
+const PROJECT_FIELD_COLUMNS = { contractType: ['contract_type'], workType: ['work_type'], client: ['client'], invoiceRecipient: ['invoice_recipient'], workLocation: ['work_location'], salesPerson: ['sales_person'], siteManager: ['site_manager'], startDate: ['start_date'], endDate: ['end_date'], contractAmount: ['contract_amount'], additionalAmount: ['additional_amount'], siteAreaM2: ['site_area_m2'], siteTsubo: ['site_tsubo'], siteUseType: ['site_use_type'], workCondition: ['work_condition'] };
+const MANIFEST_FIELDS = { discharger: ['manifestDischarger', ['manifest_discharger', 'discharger']], type: ['manifestType', ['manifest_type']], issuer: ['manifestIssuer', ['manifest_issuer']], remarks: ['manifestRemarks', ['manifest_remarks']], rows: ['manifestRows', ['manifest_entries', 'contracted_disposal_sites', 'transport_company']] };
+const PROJECT_FIELD_LABELS = { contractType: '請負区分', workType: '工事種別', client: '発注者', invoiceRecipient: '請求先', workLocation: '住所', salesPerson: '営業担当', siteManager: '現場責任者', startDate: '着工日', endDate: '完工日', contractAmount: '見積金額', additionalAmount: '追加金額', siteAreaM2: '面積（㎡）', siteTsubo: '坪数', siteUseType: '用途', workCondition: '備考欄（工事条件）', discharger: '排出事業者', type: 'マニ伝種類', issuer: '交付担当者', remarks: 'マニフェスト備考欄', rows: 'マニフェストの行' };
+const PROJECT_LOCKED_KEYS = { status: 'ステータス', billingAmount: '請求金額', invoiceMonth: '請求月' };
+const manifestRowsText = (rows) => (rows || []).filter(r => r && (r.disposal || r.transport)).map(r => `${r.disposal || '処分先なし'}/${r.transport || '運搬なし'} ${r.count || 0}枚`).join('・') || '（なし）';
+const exportProjectFields = (info) => ({
+  contractType: info.contractType || '', workType: info.workType || '', client: info.client || '', invoiceRecipient: info.invoiceRecipient || '', workLocation: info.workLocation || '',
+  salesPerson: info.salesPerson || '', siteManager: info.siteManager || '', startDate: info.startDate || '', endDate: info.endDate || '',
+  contractAmount: info.contractAmount === '' || info.contractAmount == null ? '' : Number(info.contractAmount), additionalAmount: info.additionalAmount === '' || info.additionalAmount == null ? '' : Number(info.additionalAmount),
+  siteAreaM2: info.siteAreaM2 === '' ? '' : Number(info.siteAreaM2), siteTsubo: info.siteTsubo === '' ? '' : Number(info.siteTsubo), siteUseType: info.siteUseType || '', workCondition: info.workCondition || '',
+  manifest: { discharger: info.manifestDischarger || '', type: info.manifestType || '', issuer: info.manifestIssuer || '', remarks: info.manifestRemarks || '',
+    rows: (info.manifestRows || []).filter(r => r && (r.disposal || r.transport || (r.count && r.count !== '1'))).map(r => ({ disposal: r.disposal || '', transport: r.transport || '', count: r.count === '' || r.count == null ? '' : (Number.isFinite(Number(r.count)) ? Number(r.count) : r.count) })) },
+});
+// 貼った値 → 画面の案件情報の値（画面の入力欄に入れたときと同じ形）。だめなら errors に書いて undefined
+function pasteProjectValue(key, v, where, errors) {
+  const label = PROJECT_FIELD_LABELS[key];
+  const bad = (msg) => { errors.push(`${where}の${label}（${key}）${showVal(v)}：${msg}`); return undefined; };
+  if (key === 'contractType') return CONTRACT_TYPE_OPTIONS.includes(v) ? v : bad(`「${CONTRACT_TYPE_OPTIONS.join('」か「')}」にしてください`);
+  if (key === 'workType') return v === '' || MASTER_DATA.projectNames.includes(v) ? v : bad(`画面の工事種別（${MASTER_DATA.projectNames.join('・')}）か空にしてください`);
+  if (key === 'salesPerson') return v === '' || MASTER_DATA.salesPersons.includes(v) ? v : bad(`画面の営業担当（${MASTER_DATA.salesPersons.join('・')}）か空にしてください`);
+  if (key === 'startDate' || key === 'endDate') return v === '' || isDateText(v) ? v : bad('「2026-11-22」の形か空にしてください');
+  if (key === 'contractAmount' || key === 'additionalAmount') return v === '' || (isNum(v) && v >= 0) ? v : bad('0 以上の数か空にしてください');
+  if (key === 'siteAreaM2' || key === 'siteTsubo') return v === '' || (isNum(v) && v >= 0) ? (v === '' ? '' : String(v)) : bad('0 以上の数か空にしてください');
+  if (PROJECT_TEXT_FIELDS.includes(key)) return typeof v === 'string' ? v : bad('文字で書いてください');
+  return bad('このキーは使えません');
+}
+function pasteManifest(m, where, ctx, errors, newNames) {
+  const out = {};
+  if (!isPlainObject(m)) { errors.push(`${where}の manifest：{ } で書いてください`); return out; }
+  checkKeys(m, Object.keys(MANIFEST_FIELDS), `${where}の manifest`, errors);
+  ['discharger', 'issuer', 'remarks'].forEach(k => { if (m[k] === undefined) return; if (typeof m[k] !== 'string') errors.push(`${where}の manifest.${k}：文字で書いてください`); else out[k] = m[k]; });
+  if (m.type !== undefined) { if (m.type === '' || MANIFEST_TYPE_OPTIONS.includes(m.type)) out.type = m.type; else errors.push(`${where}のマニ伝種類（manifest.type）${showVal(m.type)}：「${MANIFEST_TYPE_OPTIONS.join('」「')}」か空にしてください`); }
+  if (m.rows !== undefined) {
+    if (!Array.isArray(m.rows)) errors.push(`${where}の manifest.rows：[ ] で書いてください`);
+    else out.rows = m.rows.map((row, i) => {
+      const w = `${where}の manifest.rows ${i + 1}行目`;
+      if (!isPlainObject(row)) { errors.push(`${w}：{ } で書いてください`); return null; }
+      checkKeys(row, ['disposal', 'transport', 'count', 'allowNewName'], w, errors);
+      const disposal = String(row.disposal ?? '').trim(), transport = String(row.transport ?? '').trim();
+      checkPasteName(ctx, 'manifestDisposal', disposal, row.allowNewName === true, w, '処分先', errors, newNames);
+      checkPasteName(ctx, 'transport', transport, row.allowNewName === true, w, '運搬会社', errors, newNames);
+      const count = row.count == null || row.count === '' ? '' : Number(row.count);
+      if (count !== '' && !(Number.isFinite(count) && count >= 0)) errors.push(`${w}の枚数${showVal(row.count)}：0 以上の数で書いてください`);
+      return { disposal, transport, count: String(count === '' ? '' : count) };
+    });
+  }
+  return out;
+}
+async function prepareProjectPaste(value, selectedSite) {
+  const errors = [];
+  checkKeys(value, ['version', 'projects'], 'いちばん外側', errors);
+  const list = value.projects;
+  if (!Array.isArray(list) || list.length === 0) return { ok: false, errors: [...errors, '"projects": [ … ] に案件を1件以上書いてください'] };
+  if (list.length > PASTE_LIMITS.projects) return { ok: false, errors: [`案件は1回に ${PASTE_LIMITS.projects} 件までです（${list.length} 件あります）。分けて貼ってください`] };
+  const ctx = await loadPasteContext();
+  const items = []; const newNames = new Set(); const batchNames = new Set(); const batchNumbers = new Set();
+  const nameKey = s => String(s ?? '').trim().toLowerCase();
+  list.forEach((p, k) => {
+    let where = `案件 ${k + 1}件目`;
+    if (!isPlainObject(p)) { errors.push(`${where}：{ } で書いてください`); return; }
+    const before = errors.length;
+    Object.keys(PROJECT_LOCKED_KEYS).forEach(key => { if (key in p) errors.push(`${where}：${PROJECT_LOCKED_KEYS[key]}（${key}）は貼り付けでは変えられません（画面で変えてください）`); });
+    checkKeys(p, ['mode', 'projectNumber', 'projectName', ...Object.keys(PROJECT_FIELD_COLUMNS), 'manifest', ...Object.keys(PROJECT_LOCKED_KEYS)], where, errors);
+    let base, siteName;
+    if (p.mode === 'new') {
+      siteName = String(p.projectName ?? '').trim();
+      if (!siteName) errors.push(`${where}：現場名（projectName）を書いてください`);
+      if (p.projectNumber != null) errors.push(`${where}：新規では工事番号（projectNumber）は書けません（保存したときに自動で決まります）`);
+      const dup = ctx.sites.find(s => nameKey(s.name) === nameKey(siteName));
+      if (siteName && dup) { const pi = ctx.pis.find(x => x.site_name === dup.name); errors.push(`${where}：同じ名前の現場があります：${pi?.project_number || dup.project_number || '工事番号なし'}（${dup.name}）`); }
+      if (siteName && batchNames.has(nameKey(siteName))) errors.push(`${where}：同じ現場名を2回書いています（${siteName}）`);
+      batchNames.add(nameKey(siteName));
+      where = `案件 ${k + 1}件目（新規 ${siteName}）`;
+      base = normalizeProjectInfo({ projectName: siteName, contractType: 'フェイス', savedStatus: '着工前・進行中' }, siteName);
+    } else if (p.mode === 'update') {
+      if ('projectName' in p) errors.push(`${where}：現場名（projectName）は貼り付けでは変えられません（画面の「編集」で変えてください）`);
+      const pi = resolveProjectNumber(ctx, p.projectNumber, where, errors);
+      if (!pi) return;
+      if (batchNumbers.has(pi.project_number)) errors.push(`${where}：同じ工事番号を2回書いています（${pi.project_number}）`);
+      batchNumbers.add(pi.project_number);
+      siteName = pi.site_name; where = `案件 ${k + 1}件目（${pi.project_number} ${siteName}）`;
+      base = projectInfoFromRow(pi, siteName);
+    } else { errors.push(`${where}の mode${showVal(p.mode)}："new"（新規）か "update"（更新）にしてください`); return; }
+    if (errors.length > before) return;
+    const info = { ...base }; const written = []; const changes = [];
+    Object.keys(PROJECT_FIELD_COLUMNS).forEach(key => {
+      if (!(key in p)) return;
+      const v = pasteProjectValue(key, p[key], where, errors);
+      if (v === undefined) return;
+      written.push(key);
+      if (String(info[key] ?? '') !== String(v ?? '')) changes.push(`${PROJECT_FIELD_LABELS[key]}：${showVal(String(info[key] ?? ''))} → ${showVal(String(v ?? ''))}`);
+      info[key] = v;
+      // 画面で発注者を選ぶと、請負区分も発注者から決め直す
+      if (key === 'client' && !('contractType' in p)) info.contractType = resolveContractTypeByClient(v);
+    });
+    const rowNew = new Set();
+    if ('manifest' in p) {
+      const m = pasteManifest(p.manifest, where, ctx, errors, rowNew);
+      Object.entries(m).forEach(([k2, v]) => {
+        if (v === undefined || (Array.isArray(v) && v.some(x => !x))) return;
+        const [field] = MANIFEST_FIELDS[k2]; written.push(`manifest.${k2}`);
+        const a = k2 === 'rows' ? manifestRowsText(info.manifestRows) : String(info[field] ?? ''), b = k2 === 'rows' ? manifestRowsText(v) : String(v);
+        if (a !== b) changes.push(`${PROJECT_FIELD_LABELS[k2]}：${k2 === 'rows' ? a : showVal(a)} → ${k2 === 'rows' ? b : showVal(b)}`);
+        info[field] = v;
+      });
+    }
+    if (errors.length > before) return;
+    rowNew.forEach(n => newNames.add(n));
+    const isOpen = !!selectedSite && selectedSite === siteName && p.mode === 'update';
+    const md = s => (s ? pasteMD(s) : '未定');
+    const summary = p.mode === 'new'
+      ? `新規：${siteName}／${cleanClientName(info.client) || '発注者なし'}／${md(info.startDate)}〜${md(info.endDate)}／${pasteYen(info.contractAmount)}／責任者 ${info.siteManager || 'なし'}／マニ ${(info.manifestRows || []).filter(r => r.disposal || r.transport).length}行 ${(info.manifestRows || []).reduce((s, r) => s + (parseFloat(r.count) || 0), 0)}枚`
+      : changes.length ? `更新 ${base.projectNumber} ${siteName}\n  ・${changes.join('\n  ・')}${isOpen ? '\n  （今開いている現場です。保存すると編集フォームを読み直すので、フォームで保存していない変更は消えます）' : ''}` : `更新 ${base.projectNumber} ${siteName}：変更なし（保存しません）`;
+    items.push({ mode: p.mode, siteName, projectNumber: base.projectNumber, info, written, noChange: p.mode === 'update' && changes.length === 0, summary, label: p.mode === 'new' ? `新規 ${siteName}` : `${base.projectNumber} ${siteName}` });
+  });
+  if (errors.length) return { ok: false, errors };
+  const nNew = items.filter(x => x.mode === 'new').length, nUp = items.filter(x => x.mode === 'update' && !x.noChange).length, nSame = items.filter(x => x.noChange).length;
+  return { ok: true, items, head: [nNew && `新規 ${nNew}件`, nUp && `更新 ${nUp}件`, nSame && `変更なし ${nSame}件`].filter(Boolean).join('・'), lines: items.map(x => x.summary), newNames: [...newNames], siteNames: items.map(x => x.siteName) };
+}
+// 送る欄：新規は画面で「新規現場を追加」→「保存」と同じ（全部の欄）。更新は書いたキーの欄だけ（請負区分は画面と同じ決まりで足す）
+const projectPasteColumns = (it) => {
+  const ct = contractTypeToWrite(it.info);
+  const all = projectInfoToColumns(it.info, it.siteName, ct.value);
+  if (it.mode === 'new') { all.invoice_month = null; if (!ct.write) delete all.contract_type; return all; }
+  const cols = { site_name: it.siteName };
+  it.written.forEach(key => {
+    const names = key.startsWith('manifest.') ? MANIFEST_FIELDS[key.slice(9)][1] : PROJECT_FIELD_COLUMNS[key];
+    names.forEach(c => { cols[c] = all[c]; });
+  });
+  delete cols.contract_type;
+  if ((it.written.includes('contractType') || it.written.includes('client')) && ct.write) cols.contract_type = ct.value;
+  cols.updated_at = all.updated_at;
+  return cols;
+};
+async function saveProjectPaste(prep) {
+  const saved = [], failed = [], notTried = [], skipped = [];
+  let stop = false;
+  for (const it of prep.items) {
+    if (stop) { notTried.push(it.label); continue; }
+    if (it.noChange) { skipped.push(it.label); continue; }
+    try {
+      if (it.mode === 'new') {
+        const created = await createSiteRecords(it.siteName, { throwOnError: true });
+        if (!created.ok) throw new Error(created.reason === 'duplicate' ? '同じ名前の現場があります' : '現場名がありません');
+        it.info = { ...it.info, projectNumber: created.projectNumber };
+        it.projectNumber = created.projectNumber;
+        try {
+          await saveDroppingMissingColumns(projectPasteColumns(it), payload => sb('project_info').upsert(payload, 'site_name'), c => c !== 'site_name');
+          await sb('sites').update({ project_number: created.projectNumber, status: '着工前・進行中' }, `name=eq.${encodeURIComponent(it.siteName)}`);
+        } catch (e) { throw new Error(`現場は ${created.projectNumber} で登録しましたが、項目の保存に失敗しました（${e?.message || e}）。"mode": "update" と工事番号 ${created.projectNumber} で貼り直してください`); }
+        saved.push(`新規 ${created.projectNumber} ${it.siteName}`);
+      } else {
+        await saveDroppingMissingColumns(projectPasteColumns(it), payload => sb('project_info').upsert(payload, 'site_name'), c => c !== 'site_name');
+        saved.push(`更新 ${it.projectNumber} ${it.siteName}`);
+      }
+    } catch (e) { failed.push(`${it.label}：${e?.message || e}`); stop = true; }
+  }
+  return { saved, failed, notTried, skipped };
+}
+
+// ---------- 現場経費（直接原価）の貼り付け ----------
+// 直接原価の行（設定・編集の「直接原価」の追加と同じ形）
+const makeMiscItemRow = (name, days, amt, kubun) => ({ name, days: days ? parseInt(days) : null, amount: parseFloat(amt) || 0, kubun });
+async function prepareMiscPaste(value, selectedSite) {
+  const errors = [];
+  checkKeys(value, ['version', 'projectNumber', 'mode', 'items'], 'いちばん外側', errors);
+  if (value.mode !== 'append' && value.mode !== 'replace') errors.push(`mode${showVal(value.mode)}："append"（今の行に足す）か "replace"（表を丸ごと差し替える）にしてください`);
+  if (!Array.isArray(value.items)) errors.push('"items": [ … ] に行を書いてください');
+  const ctx = await loadPasteContext();
+  const pi = resolveProjectNumber(ctx, value.projectNumber, '現場経費', errors);
+  if (errors.length) return { ok: false, errors };
+  const rows = value.items.map((p, i) => {
+    const w = `現場経費 items ${i + 1}行目`;
+    if (!isPlainObject(p)) { errors.push(`${w}：{ } で書いてください`); return null; }
+    checkKeys(p, ['name', 'days', 'amount', 'kubun'], w, errors);
+    const name = String(p.name ?? '').trim();
+    if (!name) errors.push(`${w}：費用名（name）を書いてください`);
+    if (p.days != null && p.days !== '' && !(Number.isInteger(p.days) && p.days >= 0)) errors.push(`${w}の日数${showVal(p.days)}：0 以上の整数か null にしてください`);
+    if (!isNum(p.amount)) errors.push(`${w}の金額${showVal(p.amount)}：数で書いてください`);
+    if (p.kubun != null && p.kubun !== '' && !COST_KUBUN.includes(p.kubun)) errors.push(`${w}の区分${showVal(p.kubun)}：「${COST_KUBUN.join('」「')}」か空にしてください`);
+    return name && isNum(p.amount) ? makeMiscItemRow(name, p.days ? String(p.days) : '', String(p.amount), COST_KUBUN.includes(p.kubun) ? p.kubun : guessCostKubun(name)) : null;
+  });
+  if (errors.length) return { ok: false, errors };
+  const info = projectInfoFromRow(pi, pi.site_name);
+  const old = info.miscItems || [];
+  const next = value.mode === 'append' ? [...old, ...rows] : rows;
+  const sumOf = l => l.reduce((s, x) => s + (parseFloat(x?.amount) || 0), 0);
+  const a = sumOf(old), b = sumOf(next), diff = b - a;
+  const isOpen = !!selectedSite && selectedSite === pi.site_name;
+  const lines = [`${pi.project_number} ${pi.site_name}（${value.mode === 'append' ? '足す' : '丸ごと差し替え'}）：${old.length}行 → ${next.length}行／直接原価 合計 ${pasteYen(a)} → ${pasteYen(b)}（${diff >= 0 ? '+' : '−'}${pasteYen(Math.abs(diff))}）`,
+    ...rows.map(x => `  ・${x.name}${x.days ? ` ${x.days}日` : ''} ${pasteYen(x.amount)}（${x.kubun}）`),
+    ...(isOpen ? ['  （今開いている現場です。保存すると編集フォームを読み直すので、フォームで保存していない変更は消えます）'] : [])];
+  return { ok: true, items: [{ siteName: pi.site_name, projectNumber: pi.project_number, next }], head: `${pi.project_number} ${pi.site_name}`, lines, newNames: [], siteNames: [pi.site_name] };
+}
+async function saveMiscPaste(prep) {
+  const it = prep.items[0];
+  try {
+    await saveDroppingMissingColumns({ site_name: it.siteName, misc_items: it.next, updated_at: new Date().toISOString() }, payload => sb('project_info').upsert(payload, 'site_name'), c => c !== 'site_name');
+    return { saved: [`${it.projectNumber} ${it.siteName}（直接原価 ${it.next.length}行）`], failed: [], notTried: [], skipped: [] };
+  } catch (e) { return { saved: [], failed: [`${it.projectNumber} ${it.siteName}：${e?.message || e}`], notTried: [], skipped: [] }; }
+}
+
+// ---------- 書き出し ----------
+async function runExport(text, unitPricesByVendor) {
+  const parsed = parsePasteRequest(text);
+  if (!parsed.ok) return parsed;
+  const q = parsed.value; const errors = [];
+  checkKeys(q, ['type', 'projectNumber', 'month'], '条件', errors);
+  if (!['project', 'month', 'list', 'masters'].includes(q.type)) errors.push(`type${showVal(q.type)}："project"・"month"・"list"・"masters" のどれかにしてください`);
+  if (q.type === 'month' && !/^\d{4}-(0[1-9]|1[0-2])$/.test(q.month || '')) errors.push(`month${showVal(q.month)}：「2026-10」の形で書いてください`);
+  if (errors.length) return { ok: false, errors };
+  const exportedAt = jstIsoNow();
+  if (q.type === 'masters') {
+    const ctx = await loadPasteContext();
+    const sorted = s => [...s].sort((a, b) => a.localeCompare(b, 'ja'));
+    return { ok: true, json: {
+      version: PASTE_VERSION, type: 'masters', exportedAt,
+      contractTypes: CONTRACT_TYPE_OPTIONS, workTypes: MASTER_DATA.projectNames, salesPersons: MASTER_DATA.salesPersons,
+      siteManagers: { master: MASTER_DATA.employees, note: '直接入力もできる' }, recorders: MASTER_DATA.employees,
+      depts: Object.values(DEPT_LABELS), workersByDept: MASTER_DATA.inHouseWorkersByDept,
+      inHouseShifts: Object.entries(IN_HOUSE_SHIFT_LABELS).map(([k, label]) => ({ label, amount: inHouseShiftAmount(k), count: inHouseShiftCount(k) })),
+      outsourcingShifts: Object.entries(OUTSOURCING_SHIFT_LABELS).map(([k, label]) => ({ label, amountPerPerson: outsourcingUnitPrice(k) })),
+      outsourcingCompanies: { master: MASTER_DATA.outsourcingCompanies, usedInReports: sorted(ctx.names.company) },
+      persons: sorted(ctx.names.person), times: MASTER_DATA.workingHoursOptions,
+      haisha: Object.values(HAISHA_LABELS), wasteModes: Object.values(WASTE_MODE_LABELS),
+      haishiShifts: { 環境課配車: Object.entries(ENV_HAISHI_PRICES).map(([k, v]) => ({ label: HAISHI_SHIFT_LABELS[k], amount: v })), ワイエム配車: Object.entries(EXT_HAISHI_PRICES).map(([k, v]) => ({ label: HAISHI_SHIFT_LABELS[k], amount: v })) },
+      disposalSites: { master: MASTER_DATA.disposalSites, usedInReports: sorted(ctx.names.disposal) }, metalBuyers: sorted(ctx.names.buyer),
+      manifestTransports: sorted(ctx.names.transport), manifestTypes: MANIFEST_TYPE_OPTIONS,
+      vehicles: MASTER_DATA.vehicles.map(v => ({ type: v, amount: VEHICLE_UNIT_PRICES[v] || 0, numbers: MASTER_DATA.vehicleNumbersByType[v] || [] })),
+      heavyMachinery: MASTER_DATA.heavyMachinery, costKubun: COST_KUBUN, wasteUnits: WASTE_UNIT_OPTIONS,
+      unitPriceVendors: [{ vendor: YM_VENDOR, match: '処分先が「ワイエム」' }, { vendor: IRIMA_VENDOR, match: '処分先に「入間緑化」を含む' }, { vendor: ISHIZAKA_SEKIHO_VENDOR, match: '処分先に「石坂」と「積保」を含む' }, { vendor: MIDAC_VENDOR, match: '処分先に「ミダック」を含む' }],
+      unitPrices: Object.fromEntries(Object.entries(unitPricesByVendor || {}).map(([v, rows]) => [v, (rows || []).map(r => ({ item: r.item, unit: r.unit, price: Number(r.price) || 0, category: r.category || '' }))])),
+    } };
+  }
+  const ctx = await loadPasteContext();
+  const numberOf = name => (ctx.pis.find(p => p.site_name === name)?.project_number) || (ctx.sites.find(s => s.name === name)?.project_number) || '';
+  const siteSummary = (name) => { const pi = ctx.pis.find(p => p.site_name === name); const info = pi ? projectInfoFromRow(pi, name) : normalizeProjectInfo({}, name); return { info, pi }; };
+  if (q.type === 'list') {
+    const seen = new Set();
+    const projects = ctx.sites.filter(s => { const k = String(s.name || '').trim().toLowerCase(); if (!k || seen.has(k)) return false; seen.add(k); return true; }).map(s => {
+      const { info } = siteSummary(s.name);
+      return { projectNumber: numberOf(s.name), projectName: s.name, client: info.client || '', startDate: info.startDate || '', endDate: info.endDate || '', contractAmount: Number(info.contractAmount) || 0, additionalAmount: Number(info.additionalAmount) || 0, siteManager: info.siteManager || '', salesPerson: info.salesPerson || '', status: info.status };
+    });
+    return { ok: true, json: { version: PASTE_VERSION, type: 'list', exportedAt, count: projects.length, projects } };
+  }
+  if (q.type === 'project') {
+    const pi = resolveProjectNumber(ctx, q.projectNumber, '条件', errors);
+    if (!pi) return { ok: false, errors };
+    const info = projectInfoFromRow(pi, pi.site_name);
+    const reports = ctx.reports.filter(r => r.site_name === pi.site_name).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    const money = calcSiteMoney(reports.map(reportFromRow), info);
+    return { ok: true, json: {
+      version: PASTE_VERSION, type: 'project', exportedAt,
+      project: { mode: 'update', projectNumber: pi.project_number, ...exportProjectFields(info),
+        _ref: { projectName: pi.site_name, status: info.status, billingAmount: info.billingAmount === '' ? null : Number(info.billingAmount), invoiceMonth: info.invoiceMonth || '', forecast: info.forecast ?? null, hasCostMemo: info.costMemo != null, hasAnswerCheck: info.answerCheck != null, transferCost: Number(info.transferCost) || 0, leaseCost: Number(info.leaseCost) || 0, materialsCost: Number(info.materialsCost) || 0, revenue: money.revenue, cost: money.cost, grossProfit: money.grossProfit } },
+      miscItems: (info.miscItems || []).map(m => ({ name: m.name, days: m.days ?? null, amount: m.amount ?? 0, kubun: costKubunOf(m) })),
+      reports: reports.map(r => exportReport(r, pi.project_number)),
+    } };
+  }
+  // month: その月の日報すべて（全現場）
+  const from = `${q.month}-01`, to = `${q.month}-31`;
+  const inMonth = ctx.reports.filter(r => String(r.date || '') >= from && String(r.date || '') <= to);
+  const names = [...new Set(inMonth.map(r => r.site_name))];
+  const sites = names.map(name => {
+    const { info } = siteSummary(name);
+    return { projectNumber: numberOf(name), projectName: name, status: info.status, miscItems: (info.miscItems || []).map(m => ({ name: m.name, days: m.days ?? null, amount: m.amount ?? 0, kubun: costKubunOf(m) })),
+      reports: inMonth.filter(r => r.site_name === name).sort((a, b) => String(a.date).localeCompare(String(b.date))).map(r => exportReport(r, numberOf(name))) };
+  }).sort((a, b) => String(a.projectNumber).localeCompare(String(b.projectNumber)));
+  return { ok: true, json: { version: PASTE_VERSION, type: 'month', month: q.month, exportedAt, siteCount: sites.length, reportCount: inMonth.length, sites } };
+}
+// 書き出しの条件（version は要らない）
+const parsePasteRequest = (text) => {
+  const t = String(text || '').trim();
+  if (!t) return { ok: false, errors: ['条件を書いてください（例 { "type": "project", "projectNumber": "2026-057" }）'] };
+  try { const v = JSON.parse(t); return isPlainObject(v) ? { ok: true, value: v } : { ok: false, errors: ['条件は { } で書いてください'] }; }
+  catch (e) { return { ok: false, errors: [`条件を JSON として読めません（${e.message}）`] }; }
+};
+// 貼り付けの JSON（version: 1 が要る）
+const parsePasteJson = (text) => {
+  const t = String(text || '').trim();
+  if (!t) return { ok: false, empty: true, errors: [] };
+  let v; try { v = JSON.parse(t); } catch (e) { return { ok: false, errors: [`JSON として読めません（${e.message}）`] }; }
+  if (!isPlainObject(v)) return { ok: false, errors: ['いちばん外側は { } で書いてください'] };
+  if (v.version !== PASTE_VERSION) return { ok: false, errors: [`"version": ${PASTE_VERSION} を書いてください（今は ${JSON.stringify(v.version)}）`] };
+  return { ok: true, value: v };
+};
+
+// ---------- 画面（設定・編集の一番下。閉じた状態で置く） ----------
+const PASTE_BOX = { marginBottom: 14, padding: '14px 16px', borderRadius: 12, background: '#3F3F3F', border: '1px solid rgba(255,255,255,0.08)' };
+const PASTE_TITLE = { fontSize: 10, fontWeight: 700, color: '#60a5fa', textTransform: 'uppercase', letterSpacing: '.08em' };
+const PASTE_TEXTAREA = { width: '100%', minHeight: 180, padding: '10px', background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.05)', color: '#fff', borderRadius: 8, fontSize: 13, lineHeight: 1.45, outline: 'none', boxSizing: 'border-box', fontFamily: 'monospace', resize: 'vertical' };
+const pasteBtn = (enabled) => ({ marginTop: 10, width: '100%', padding: '12px', borderRadius: 10, border: 'none', fontSize: 14, fontWeight: 700, fontFamily: 'inherit', cursor: enabled ? 'pointer' : 'not-allowed', background: enabled ? 'linear-gradient(135deg,#2563EB,#4f46e5)' : 'rgba(255,255,255,0.08)', color: enabled ? '#fff' : 'rgba(255,255,255,0.35)' });
+const PASTE_STATUS_COLOR = { empty: 'rgba(255,255,255,0.45)', checking: 'rgba(255,255,255,0.6)', ok: '#4ade80', error: '#f87171', saving: 'rgba(255,255,255,0.6)', saved: '#4ade80', partial: '#fbbf24' };
+const PasteLines = ({ lines }) => lines.map((line, i) => <div key={i} style={{ whiteSpace: 'pre-wrap' }}>{line}</div>);
+
+// 貼り付け欄1つ（開くボタン → 入力欄 → 結果 → 保存）。id は docs/paste-format.md の一覧のとおり。変えない
+function PasteCard({ id, title, hint, placeholder, prepare, save, onSaved }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState('');
+  const [state, setState] = useState({ status: 'empty' });
+  const [prep, setPrep] = useState(null);
+  const seq = useRef(0);
+  const keepResultRef = useRef(false); // 保存したあと入力欄を空にしたときは、保存の結果を残す
+  useEffect(() => {
+    const my = ++seq.current;
+    const parsed = parsePasteJson(text);
+    if (parsed.empty && keepResultRef.current) { keepResultRef.current = false; return undefined; }
+    keepResultRef.current = false;
+    if (parsed.empty) { setPrep(null); setState({ status: 'empty' }); return undefined; }
+    if (!parsed.ok) { setPrep(null); setState({ status: 'error', errors: parsed.errors }); return undefined; }
+    setPrep(null); setState({ status: 'checking' });
+    const timer = setTimeout(async () => {
+      let r;
+      try { r = await prepare(parsed.value); } catch (e) { r = { ok: false, errors: [`読み込めませんでした（${e?.message || e}）`] }; }
+      if (seq.current !== my) return;
+      if (r.ok) { setPrep({ ...r, text }); setState({ status: 'ok' }); } else setState({ status: 'error', errors: r.errors });
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [text]);
+  const canSave = state.status === 'ok' && !!prep && prep.text === text && prep.items.some(x => !x.noChange);
+  const handleSave = async () => {
+    if (!canSave) return;
+    const my = ++seq.current;
+    setState({ status: 'saving' });
+    // 保存の直前にもう一度確かめる（書き出した後の修正・入力中・同じ日の日報）
+    let fresh;
+    try { fresh = await prepare(parsePasteJson(text).value); } catch (e) { fresh = { ok: false, errors: [`読み込めませんでした（${e?.message || e}）`] }; }
+    if (!fresh.ok) { if (seq.current === my) { setPrep(null); setState({ status: 'error', errors: fresh.errors }); } return; }
+    const res = await save(fresh);
+    setPrep(null);
+    setState({ status: res.failed.length ? 'partial' : 'saved', res });
+    // 入力欄は空にする（保存できなかったものを貼り直すときに、同じ文字でも確かめ直せるように）
+    keepResultRef.current = true; setText('');
+    if (res.saved.length && onSaved) { try { await onSaved(fresh.siteNames || []); } catch (e) { console.error(e); } }
+  };
+  const res = state.res;
+  const body = {
+    empty: ['JSON を貼ってください'],
+    checking: ['確かめています…'],
+    saving: ['保存しています…'],
+    error: ['読み込めません（保存できません）', ...(state.errors || []).map(e => `・${e}`)],
+    ok: prep ? [`読み込めました（${prep.head}）`, ...prep.lines, ...(prep.newNames.length ? [`新しい名前：${prep.newNames.join('・')}`] : []), ...(prep.items.some(x => !x.noChange) ? [] : ['変更がないので保存しません'])] : [],
+    saved: res ? [`保存しました（${res.saved.length}件）`, ...res.saved.map(s => `・${s}`), ...(res.skipped.length ? [`変更なし（保存していません）：${res.skipped.join('、')}`] : [])] : [],
+    partial: res ? [`途中で止まりました。保存できたもの ${res.saved.length}件・できなかったもの ${res.failed.length + res.notTried.length}件`,
+      ...(res.saved.length ? ['保存できたもの：', ...res.saved.map(s => `・${s}`)] : ['保存できたもの：なし']),
+      '保存できなかったもの：', ...res.failed.map(s => `・${s}`), ...res.notTried.map(s => `・${s}（前の件で止まったため保存していません）`),
+      ...(res.skipped.length ? [`変更なし（保存していません）：${res.skipped.join('、')}`] : []),
+      '保存できなかったものだけを貼り直してください（保存できた新規の日報を入れて貼ると、同じ日の日報があるので止まります）'] : [],
+  }[state.status] || [];
+  return (
+    <div style={PASTE_BOX}>
+      <button id={`${id}-toggle`} type="button" aria-expanded={open} aria-controls={`${id}-fields`} onClick={() => setOpen(o => !o)}
+        style={{ width: '100%', padding: 0, background: 'none', border: 'none', cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'inherit' }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={PASTE_TITLE}>{title}</div>
+          <div style={{ marginTop: 4, fontSize: 11, color: 'rgba(255,255,255,0.5)', lineHeight: 1.4 }}>{hint}</div>
+        </div>
+        <GradChevron open={open} size={16} />
+      </button>
+      {open && (
+        <div id={`${id}-fields`} style={{ marginTop: 12 }}>
+          <textarea id={`${id}-json`} name={`${id}-json`} data-paste-version={PASTE_VERSION} value={text} spellCheck={false} autoCapitalize="off" autoCorrect="off" autoComplete="off"
+            onChange={e => setText(e.target.value)} placeholder={placeholder} style={PASTE_TEXTAREA} />
+          <div id={`${id}-result`} role="status" aria-live="polite" data-status={state.status}
+            style={{ marginTop: 8, fontSize: 12, fontWeight: 600, color: PASTE_STATUS_COLOR[state.status], lineHeight: 1.55, overflowWrap: 'anywhere' }}>
+            <PasteLines lines={body} />
+          </div>
+          <button id={`${id}-save`} type="button" disabled={!canSave} onClick={handleSave} style={pasteBtn(canSave)}>保存</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// 書き出し（条件を入れて「書き出す」→ JSON。保存はしない）
+function ExportCard({ unitPricesByVendor }) {
+  const [open, setOpen] = useState(false);
+  const [req, setReq] = useState('');
+  const [out, setOut] = useState('');
+  const [state, setState] = useState({ status: 'empty' });
+  const [copied, setCopied] = useState('');
+  const outRef = useRef(null);
+  const handleRun = async () => {
+    setState({ status: 'checking' }); setCopied('');
+    let r;
+    try { r = await runExport(req, unitPricesByVendor); } catch (e) { r = { ok: false, errors: [`書き出せませんでした（${e?.message || e}）`] }; }
+    if (!r.ok) { setOut(''); setState({ status: 'error', errors: r.errors }); return; }
+    const s = JSON.stringify(r.json, null, 2);
+    const j = r.json;
+    const what = j.type === 'project' ? `${j.project.projectNumber} ${j.project._ref.projectName}・日報 ${j.reports.length}件` : j.type === 'month' ? `${j.month}・${j.siteCount}現場・日報 ${j.reportCount}件` : j.type === 'list' ? `現場 ${j.count}件` : '選べる言葉の一覧';
+    setOut(s); setState({ status: 'ok', text: `書き出しました（${what}・${s.length.toLocaleString('ja-JP')} 文字）` });
+  };
+  const handleCopy = async () => {
+    if (!out) return;
+    try { await navigator.clipboard.writeText(out); setCopied('コピーしました'); }
+    catch { try { outRef.current?.select(); document.execCommand('copy'); setCopied('コピーしました'); } catch { setCopied('コピーできませんでした（欄を選んでコピーしてください）'); } }
+  };
+  const lines = { empty: ['条件を書いて「書き出す」を押してください'], checking: ['書き出しています…'], ok: [state.text], error: ['書き出せません', ...(state.errors || []).map(e => `・${e}`)] }[state.status] || [];
+  return (
+    <div style={PASTE_BOX}>
+      <button id="export-toggle" type="button" aria-expanded={open} aria-controls="export-fields" onClick={() => setOpen(o => !o)}
+        style={{ width: '100%', padding: 0, background: 'none', border: 'none', cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'inherit' }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={PASTE_TITLE}>書き出し</div>
+          <div style={{ marginTop: 4, fontSize: 11, color: 'rgba(255,255,255,0.5)', lineHeight: 1.4 }}>案件・日報・現場経費・選べる言葉を JSON で出します（保存はしません）</div>
+        </div>
+        <GradChevron open={open} size={16} />
+      </button>
+      {open && (
+        <div id="export-fields" style={{ marginTop: 12 }}>
+          <textarea id="export-request" name="export-request" data-paste-version={PASTE_VERSION} value={req} spellCheck={false} autoCapitalize="off" autoCorrect="off" autoComplete="off"
+            onChange={e => setReq(e.target.value)} placeholder={'{ "type": "project", "projectNumber": "2026-057" }'} style={{ ...PASTE_TEXTAREA, minHeight: 64 }} />
+          <button id="export-run" type="button" onClick={handleRun} disabled={state.status === 'checking'} style={pasteBtn(state.status !== 'checking')}>書き出す</button>
+          <div id="export-result" role="status" aria-live="polite" data-status={state.status}
+            style={{ marginTop: 8, fontSize: 12, fontWeight: 600, color: PASTE_STATUS_COLOR[state.status], lineHeight: 1.55, overflowWrap: 'anywhere' }}>
+            <PasteLines lines={lines} />
+          </div>
+          <textarea id="export-json" name="export-json" ref={outRef} value={out} readOnly spellCheck={false} style={{ ...PASTE_TEXTAREA, minHeight: 220, marginTop: 8 }} />
+          <button id="export-copy" type="button" onClick={handleCopy} disabled={!out} style={pasteBtn(!!out)}>コピー</button>
+          {copied && <div style={{ marginTop: 6, fontSize: 11, color: '#4ade80' }}>{copied}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PasteExportPanel({ unitPricesByVendor, currentUserId, selectedSite, onSaved }) {
+  const [open, setOpen] = useState(false);
+  const priceMaps = buildPriceMaps(unitPricesByVendor);
+  return (
+    <div id="paste-export" style={{ marginTop: 28, paddingTop: 16, borderTop: '1px dashed #D1D5DB' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <button id="paste-export-toggle" type="button" aria-expanded={open} aria-controls="paste-export-fields" onClick={() => setOpen(o => !o)}
+          style={{ padding: '8px 12px', borderRadius: 9, border: '1px solid #D1D5DB', background: '#fff', color: '#374151', fontSize: 12, fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit' }}>
+          貼り付け・書き出し（管理用）{open ? ' ▲' : ' ▼'}
+        </button>
+        <span style={{ fontSize: 10, color: '#6B7280' }}>管理用。ふだんの入力は日報入力から</span>
+      </div>
+      {open && (
+        <div id="paste-export-fields" style={{ marginTop: 14 }}>
+          <PasteCard id="project-paste" title="案件（貼り付け）" hint="新規登録と、項目の更新（マニフェスト欄まで）。ステータス・請求金額・請求月は変えません"
+            placeholder={'{ "version": 1, "projects": [ { "mode": "new", "projectName": "…" } ] }'}
+            prepare={v => prepareProjectPaste(v, selectedSite)} save={saveProjectPaste} onSaved={onSaved} />
+          <PasteCard id="report-paste" title="日報（貼り付け）" hint="日報の新規と修正。金額は画面と同じに計算します（人工の単価・金額は書けません）"
+            placeholder={'{ "version": 1, "reports": [ { "mode": "new", "projectNumber": "2026-000", "date": "2026-11-21", "recorder": "…" } ] }'}
+            prepare={v => prepareReportPaste(v, priceMaps)} save={p => saveReportPaste(p, currentUserId)} onSaved={onSaved} />
+          <PasteCard id="misc-paste" title="現場経費（貼り付け）" hint="編集フォームの「直接原価（リース・機材・資材・経費等）」の表。足す（append）か、丸ごと差し替え（replace）"
+            placeholder={'{ "version": 1, "projectNumber": "2026-057", "mode": "append", "items": [ { "name": "…", "days": null, "amount": 0, "kubun": "外注" } ] }'}
+            prepare={v => prepareMiscPaste(v, selectedSite)} save={saveMiscPaste} onSaved={onSaved} />
+          <ExportCard unitPricesByVendor={unitPricesByVendor} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo, onSave, onAddSite, onDeleteSite, onRenameSite, onNavigate, onSelectSite, onStatusChange, unitPricesByVendor = {}, currentUserId = '', onPasteSaved }) {
   const [showAddSite, setShowAddSite] = useState(false);
   const [newSiteName, setNewSiteName] = useState('');
   const [openCard, setOpenCard] = useState(null);
@@ -3372,7 +4348,7 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                               {renderItems(miscItems,(i)=>setProjectInfo({...projectInfo,miscItems:miscItems.filter((_,j)=>j!==i)}),'#a855f7','rgba(168,85,247,0.12)',
                                 (i,kubun)=>setProjectInfo({...projectInfo,miscItems:miscItems.map((it,j)=>j===i?{...it,kubun}:it)}))}
                               {miscItems.length>0&&<div style={{display:'flex',justifyContent:'flex-end',gap:8,padding:'4px 4px',borderTop:'1px solid rgba(168,85,247,0.1)',marginBottom:2}}><span style={{fontSize:10,color:'rgba(255,255,255,0.45)',fontFamily:'monospace'}}>小計</span><span style={{fontSize:14,fontWeight:800,color:'#a855f7',fontVariantNumeric:'tabular-nums'}}>¥{formatCurrency(miscItems.reduce((s,i)=>s+(parseFloat(i.amount)||0),0))}</span></div>}
-                              {renderForm('misc',MISC_QUICK,'#a855f7','linear-gradient(135deg,#7c3aed,#a855f7)',(name,days,amt,kubun)=>{const ni={name,days:days?parseInt(days):null,amount:parseFloat(amt)||0,kubun};setProjectInfo({...projectInfo,miscItems:[...miscItems,ni],_miscName:'',_miscDays:'',_miscAmt:'',_miscKubun:''});})}
+                              {renderForm('misc',MISC_QUICK,'#a855f7','linear-gradient(135deg,#7c3aed,#a855f7)',(name,days,amt,kubun)=>{const ni=makeMiscItemRow(name,days,amt,kubun);setProjectInfo({...projectInfo,miscItems:[...miscItems,ni],_miscName:'',_miscDays:'',_miscAmt:'',_miscKubun:''});})}
                               <div style={{marginTop:12,padding:'12px 14px',borderRadius:10,background:'#3F3F3F',border:'1px solid rgba(255,255,255,0.08)'}}>
                                 <div style={{fontSize:9,fontWeight:700,color:'rgba(255,255,255,0.45)',textTransform:'uppercase',letterSpacing:'.08em',marginBottom:8,fontFamily:'monospace'}}>コストサマリー</div>
                                 <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'5px 0',borderBottom:'1px solid rgba(255,255,255,0.04)'}}>
@@ -3598,6 +4574,9 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
             現場が登録されていません
           </div>
         )}
+
+        {/* 貼り付け・書き出し（管理用。閉じた状態で一番下に置く） */}
+        <PasteExportPanel unitPricesByVendor={unitPricesByVendor} currentUserId={currentUserId} selectedSite={selectedSite} onSaved={onPasteSaved} />
       </div>
     </div>
   );
@@ -10216,6 +11195,15 @@ export default function LOGIOApp() {
     return true;
   };
 
+  // 貼り付け（設定・編集の一番下）で保存したあと: 現場一覧と、開いている現場を読み直す
+  const handlePasteSaved = async (siteNames = []) => {
+    await loadSites();
+    if (selectedSite && siteNames.includes(selectedSite)) {
+      await loadProjectInfo(selectedSite);
+      await loadReports(selectedSite);
+    }
+  };
+
   const handleDeleteReport = async (reportId) => {
     if (!confirm('この日報を削除しますか？')) return;
     try {
@@ -10426,7 +11414,7 @@ export default function LOGIOApp() {
               themeSong={themeSong}
             />
           )}
-          {currentPage === 'settings' && <ProjectSettingsPage sites={sites} selectedSite={selectedSite} projectInfo={projectInfo} setProjectInfo={setProjectInfo} onSave={handleSaveProject} onAddSite={handleAddSite} onDeleteSite={handleDeleteSite} onRenameSite={handleRenameSite} onNavigate={handleNavigate} onSelectSite={handleSelectSite} onStatusChange={handleStatusChange} />}
+          {currentPage === 'settings' && <ProjectSettingsPage sites={sites} selectedSite={selectedSite} projectInfo={projectInfo} setProjectInfo={setProjectInfo} onSave={handleSaveProject} onAddSite={handleAddSite} onDeleteSite={handleDeleteSite} onRenameSite={handleRenameSite} onNavigate={handleNavigate} onSelectSite={handleSelectSite} onStatusChange={handleStatusChange} unitPricesByVendor={unitPricesByVendor} currentUserId={currentUser?.userId || ''} onPasteSaved={handlePasteSaved} />}
           {currentPage === 'input' && (
             <ReportInputPage
               key={editingReport ? editingReport.id : 'new'}

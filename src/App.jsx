@@ -3834,6 +3834,284 @@ const applyFormToRows = (list, { editingIdx, form, loaded, isValid, makeRow }) =
   return { list: [...list, makeRow(null)], used: true };
 };
 
+// ========== 日報の行の作り方（日報入力の画面と、設定・編集の貼り付けで共通） ==========
+// 入力欄の中身（フォーム）から、日報に保存する行を作る。単価・配車費・乗換の決め方はここにだけ書く
+// 自社人工・外注人工の単価（1人あたり）
+const REPORT_LABOR_PRICES = { inHouseDaytime: 25000, inHouseNighttime: 35000, inHouseNightLoading: 25000, inHouseHalfDay: 12500, outsourcingDaytime: 25000, outsourcingNighttime: 30000 };
+// 配車費（昼・夜）
+const ENV_HAISHI_PRICES = { day:20000, night:30000 };  // 環境課配車
+const EXT_HAISHI_PRICES = { day:22000, night:32000 };  // ワイエム配車
+
+// 自社人工：区分ごとの金額と人数（半日は 0.5 人）
+const inHouseShiftAmount = (shift) => {
+  if (shift === 'nighttime') return REPORT_LABOR_PRICES.inHouseNighttime;
+  if (shift === 'nightLoading') return REPORT_LABOR_PRICES.inHouseNightLoading;
+  if (shift === 'halfDay') return REPORT_LABOR_PRICES.inHouseHalfDay;
+  return REPORT_LABOR_PRICES.inHouseDaytime;
+};
+const inHouseShiftCount = (shift) => (shift === 'halfDay' ? 0.5 : 1);
+// 自社人工の行（入力欄 { name, start, end, shift, dept } から）
+const makeInHouseWorkerRow = (form) => ({ ...form, count: inHouseShiftCount(form.shift), amount: inHouseShiftAmount(form.shift) });
+// 外注人工：1人あたりの単価と、行（入力欄 { company, count, shift, start, end } から）
+const outsourcingUnitPrice = (shift) => (shift === 'nighttime' ? REPORT_LABOR_PRICES.outsourcingNighttime : REPORT_LABOR_PRICES.outsourcingDaytime);
+const makeOutsourcingRow = (form) => {
+  const count = parseFloat(form.count) || 0;
+  return { ...form, count, amount: count * outsourcingUnitPrice(form.shift) };
+};
+// 車両の行（入力欄 { type, number, driver } から）
+const makeVehicleRow = (form) => ({ ...form, amount: VEHICLE_UNIT_PRICES[form.type] || 0 });
+// 重機の行（入力欄 { type, price } から）
+const makeMachineryRow = (form) => ({ type: form.type, unitPrice: parseFloat(form.price) || 0 });
+// 経費の行（入力欄 { name, amt } と、選んだ区分から。空なら名前から決める）。上書きのときは元の行のほかの項目を残す
+const makeExpenseRow = (form, kubunPicked, prev) => {
+  const name = (form.name || '').trim();
+  const amount = parseFloat(form.amt) || 0;
+  const kubun = kubunPicked || guessCostKubun(name);
+  return prev ? { ...prev, name, amount, kubun } : { name, amount, kubun };
+};
+
+// 産廃の行の配車の種類（self=自社運搬 / env=環境課配車 / ext=ワイエム配車）
+const detectWasteKind = (w) => {
+  if (w.haisha === 'env') return 'env';
+  if (w.haisha === 'ext') return 'ext';
+  if (w.kind === 'env') return 'env';
+  if (w.kind === 'ext') return 'ext';
+  return 'self';
+};
+// 金属売上の行か（配車の種類とは別）
+const isScrapWasteRow = (w) => {
+  if (!w) return false;
+  return w.isScrap === true || (w.amount || 0) < 0 || w.manifestNumber === '-' || w.kind === 'scrap';
+};
+
+// ★ wasteItems の配車費を付け直す（行の追加・上書き・削除のあと）
+//   ・例外金額（手入力）の行は金額を変えない
+//   ・ワイエム配車でマニフェストNo.がある行は、マニフェストNo.だけで判定する（1台＝マニ1枚）。
+//     同じマニフェストNo.の1行目だけ配車費を付け、2行目以降は0。違うマニフェストNo.なら別に付ける
+//   ・環境課配車と、マニフェストNo.が空欄のワイエム配車は、車両（運転者・車種・車番・昼夜）で判定する。
+//     同じ配車の1行目だけ配車費を付け、2行目以降は0
+const normalizeHaishiAmounts = (items) => {
+  const chargedSlots = new Set();        // 配車費を付けた配車（kind+運転者+車種+車番+昼夜）
+  const chargedExtManifests = new Set(); // 配車費を付けたワイエム配車のマニフェストNo.
+  return items.map(it => {
+    if (!it) return it;
+    const kind = it.haisha || it.kind || '';
+    if (kind !== 'env' && kind !== 'ext') return it;
+    const prices = kind === 'env' ? ENV_HAISHI_PRICES : EXT_HAISHI_PRICES;
+    const slot = `${kind}|${it.driver||''}|${it.vType||''}|${it.vNumber||''}|${it.haishiShift||''}`;
+    const manifest = kind === 'ext' ? extManifestKey(it) : '';
+    if (isHaishiOverrideItem(it)) {
+      if (manifest) chargedExtManifests.add(manifest);
+      return it;
+    }
+    if (manifest) {
+      if (chargedExtManifests.has(manifest)) return { ...it, haishiAmount: 0 };
+      chargedExtManifests.add(manifest);
+      chargedSlots.add(slot);
+      return { ...it, haishiAmount: prices[it.haishiShift] || 0 };
+    }
+    if (chargedSlots.has(slot)) return { ...it, haishiAmount: 0 };
+    chargedSlots.add(slot);
+    return { ...it, haishiAmount: prices[it.haishiShift] || 0 };
+  });
+};
+
+// ワイエム配車: 同じマニフェストNo.の配車費をすでに計上している行（この行より前）
+const findExtManifestCountedByIn = (wasteItems, form, editingIdx) => {
+  const manifest = String(form.manifest || '').trim();
+  if (!manifest || (form.mode || 'cost') !== 'cost') return null;
+  const limit = editingIdx !== null ? editingIdx : wasteItems.length;
+  return wasteItems.find((it, j) => j < limit && detectWasteKind(it) === 'ext' && extManifestKey(it) === manifest) || null;
+};
+
+// 保存済みの産廃の行を、入力欄の中身に戻す（行をタップして編集するとき）
+const wasteRowToForm = (w, priceMaps) => {
+  const kind = detectWasteKind(w);
+  const scrap = isScrapWasteRow(w);
+  return {
+    mode: scrap ? 'revenue' : 'cost',
+    type:w.material, disposal:w.disposalSite,
+    qty:String(w.quantity), unit: scrap ? 'kg' : (w.unit||'㎥'),
+    price:String(Math.abs(w.amount||0)),  // 表示は絶対値
+    manifest:(w.manifestNumber==='-'?'':w.manifestNumber||''),
+    haisha:w.haisha||'',
+    driver:w.driver||'', vType:w.vType||'', vNumber:w.vNumber||'',
+    // 例外金額の行は金額ごと開く（印のない古い行も、シフトなしで金額があれば例外金額とみなす）
+    haishiShift:w.haishiShift||'',
+    haishiOverride: kind === 'ext' && isHaishiOverrideItem(w),
+    haishiPrice: kind === 'ext' && isHaishiOverrideItem(w) ? String(w.haishiAmount||0) : '',
+    workerName:w.workerName||'', workerVType:w.workerVType||'', workerVNumber:w.workerVNumber||'',
+    volumeM3: w.volumeM3 ? String(w.volumeM3) : '',
+    isSwap: w.isSwap === true,
+    // priceSource がない既存の行は手入力扱い（金額を勝手に計算し直さない。指示書 3-6）
+    priceSource: w.priceSource === 'master' ? 'master' : 'manual',
+    priceOverride: w.priceOverride === true,
+    unitPrice: w.priceSource === 'master' ? (Number(w.unitPrice) || 0) : 0,
+    // 単価表のある処分先で、表にない品名なら「その他（直接入力）」として開く
+    typeCustom: !scrap && !!masterMapFor(w.disposalSite, priceMaps) && !!w.material && !masterMapFor(w.disposalSite, priceMaps).has(w.material),
+    carried: false,
+  };
+};
+
+// 産廃の行を足す・上書きする（自社運搬・環境課配車・ワイエム配車）。入力が足りなくて足せないときは null
+//  wasteItems / scrapItems: いまの行 / form: 産廃の入力欄 / mode: 'cost'（産廃処分）・'revenue'（金属売上）・'tool'（道具車。自社運搬だけ）
+//  editingIdx: 上書きする行（足すときは null） / editingScrapIdx: 旧形式の金属売上で上書き中の行 / dept: 自社運搬の部署（'out'＝外注車）
+//  戻り値: 足した・上書きしたあとの wasteItems（配車費・乗換の印は付け直し済み）
+function applySelfWasteForm({ wasteItems, scrapItems, form, mode, editingIdx, editingScrapIdx, dept }) {
+  // ★ 道具車/空車対応: 車種が入っていれば、種類・処分先・数量なしでも追加OK
+  const isToolMode = mode === 'tool';
+  const hasWaste = form.type && form.disposal && form.qty;
+  const hasVehicle = form.workerVType;
+  if (!isToolMode && !hasWaste && !hasVehicle) return null;
+  if (isToolMode && !form.workerVType) return null;
+  const qty = parseFloat(form.qty)||0, price = parseFloat(form.price)||0;
+  const workerVehicleAmount = VEHICLE_UNIT_PRICES[form.workerVType] || 0;
+  const isRevenue = mode === 'revenue';
+
+  // ★ 編集中は現在のフォーム値を尊重し、新規追加時だけ重複判定を行う
+  const computeIsSwap = () => {
+    if (editingIdx !== null) return form.isSwap === true;
+    const workerName = (form.workerName||'').trim();
+    if (!workerName || !form.workerVType) return false;
+    const existingWaste = wasteItems.some((w, i) => i !== editingIdx && w.workerName === workerName && w.workerVType);
+    const existingScrap = scrapItems.some((s, i) => i !== editingScrapIdx && s.workerName === workerName && s.workerVType);
+    return existingWaste || existingScrap;
+  };
+  const computedIsSwap = computeIsSwap();
+
+  const isOutsourceVehicle = dept === 'out';
+  const newItem = {
+    kind: isToolMode ? 'tool' : 'self',
+    isScrap: isRevenue,
+    isToolVehicle: isToolMode, // ★ 道具車フラグ
+    isOutsource: isOutsourceVehicle, // ★ 外注車フラグ (個人名なし、車番手入力)
+    material: isToolMode ? '道具車' : form.type,
+    disposalSite: isToolMode ? '' : form.disposal,
+    quantity: isToolMode ? 0 : qty,
+    ...wastePriceFields(form),
+    amount: isToolMode ? 0 : (isRevenue ? -Math.abs(price) : price),
+    manifestNumber: isToolMode ? '' : (isRevenue ? '-' : (form.manifest||'')),
+    haisha:'', haishiAmount:0,
+    workerName: isOutsourceVehicle ? '' : (form.workerName||''),
+    workerVType:form.workerVType||'',
+    workerVNumber:form.workerVNumber||'',
+    vehicleAmount:workerVehicleAmount,
+    volumeM3: form.volumeM3 ? parseFloat(form.volumeM3) : null,
+    isSwap: isOutsourceVehicle ? false : computedIsSwap, // ★ 外注は乗り換え判定対象外
+  };
+  if (editingIdx !== null) {
+    const items = [...wasteItems]; items[editingIdx] = newItem;
+    return normalizeSwapFlags(items);
+  }
+  return [...wasteItems, newItem];
+}
+
+// 環境課配車 (運転者+車両+シフト + 産廃情報)
+function applyEnvWasteForm({ wasteItems, form, mode, editingIdx }) {
+  if (!form.type||!form.disposal||!form.qty) return null;
+  if (!form.driver) return null;
+  // ★ シフト未選択時、同配車の既存シフトを自動継承
+  let effectiveShift = form.haishiShift;
+  if (!effectiveShift) {
+    const existing = wasteItems.find((it,idx)=>
+      idx !== editingIdx &&
+      (it.haisha==='env' || it.kind==='env') &&
+      (it.driver||'') === (form.driver||'') &&
+      (it.vType||'') === (form.vType||'') &&
+      (it.vNumber||'') === (form.vNumber||'')
+    );
+    if (existing) effectiveShift = existing.haishiShift;
+    else return null; // シフト未選択かつ既存もない場合は中止
+  }
+  const qty = parseFloat(form.qty)||0, price = parseFloat(form.price)||0;
+  // ★ 同配車(運転者+車両+シフト)が既に計上されているか判定
+  const alreadyCounted = wasteItems.some((it,idx)=>
+    idx !== editingIdx &&
+    (it.haisha==='env' || it.kind==='env') &&
+    (it.driver||'') === (form.driver||'') &&
+    (it.vType||'') === (form.vType||'') &&
+    (it.vNumber||'') === (form.vNumber||'') &&
+    it.haishiShift === effectiveShift
+  );
+  const haishiAmount = alreadyCounted ? 0 : (ENV_HAISHI_PRICES[effectiveShift] || 0);
+  const isRevenue = mode === 'revenue';
+  const newItem = {
+    kind:'env',
+    isScrap: isRevenue,
+    material:form.type, disposalSite:form.disposal,
+    quantity:qty, ...wastePriceFields(form),
+    amount: isRevenue ? -Math.abs(price) : price,
+    manifestNumber: isRevenue ? '-' : (form.manifest||''),
+    haisha:'env',
+    driver:form.driver,
+    vType:form.vType||'', vNumber:form.vNumber||'',
+    haishiShift:effectiveShift, haishiAmount,
+    workerName:'', workerVType:'', workerVNumber:'', vehicleAmount:0,
+    volumeM3: form.volumeM3 ? parseFloat(form.volumeM3) : null,
+  };
+  if (editingIdx !== null) {
+    const items = [...wasteItems]; items[editingIdx] = newItem;
+    return normalizeHaishiAmounts(items);
+  }
+  return normalizeHaishiAmounts([...wasteItems, newItem]);
+}
+
+// ワイエム配車 (シフト or 例外金額 + 車両任意 + 産廃情報)
+function applyExtWasteForm({ wasteItems, form, mode, editingIdx }) {
+  if (!form.type||!form.disposal||!form.qty) return null;
+  const isRevenue = mode === 'revenue';
+  const hasManifest = !isRevenue && !!String(form.manifest||'').trim();
+  // 例外金額の行は、同じマニフェストNo.でも金額をそのまま使う
+  const manifestCountedBy = form.haishiOverride ? null : findExtManifestCountedByIn(wasteItems, form, editingIdx);
+  // ★ シフト/例外金額未選択時、同じマニフェストNo.の行 → 同配車の既存シフトの順で自動継承
+  let effectiveShiftExt = form.haishiShift;
+  if (!form.haishiOverride && !effectiveShiftExt) {
+    const existing = manifestCountedBy || wasteItems.find((it,idx)=>
+      idx !== editingIdx &&
+      (it.haisha==='ext' || it.kind==='ext') &&
+      (it.vType||'') === (form.vType||'') &&
+      (it.vNumber||'') === (form.vNumber||'') &&
+      !it.haishiOverride
+    );
+    if (existing) effectiveShiftExt = existing.haishiShift;
+    else return null;
+  }
+  const qty = parseFloat(form.qty)||0, price = parseFloat(form.price)||0;
+  // ★ 同配車(車両+シフト)が既に計上されているか判定 (例外金額・マニフェストNo.がある行は対象外)
+  const alreadyCountedExt = !form.haishiOverride && !hasManifest && wasteItems.some((it,idx)=>
+    idx !== editingIdx &&
+    (it.haisha==='ext' || it.kind==='ext') &&
+    (it.vType||'') === (form.vType||'') &&
+    (it.vNumber||'') === (form.vNumber||'') &&
+    it.haishiShift === effectiveShiftExt &&
+    !it.haishiOverride
+  );
+  const haishiAmount = form.haishiOverride
+    ? (parseFloat(form.haishiPrice)||0)
+    : ((manifestCountedBy || alreadyCountedExt) ? 0 : (EXT_HAISHI_PRICES[effectiveShiftExt] || 0));
+  const newItem = {
+    kind:'ext',
+    // ★ 例外金額の行に印を残す（印がないと配車費の付け直しで 0 に戻ってしまっていた）
+    haishiOverride: form.haishiOverride === true,
+    isScrap: isRevenue,
+    material:form.type, disposalSite:form.disposal,
+    quantity:qty, ...wastePriceFields(form),
+    amount: isRevenue ? -Math.abs(price) : price,
+    manifestNumber: isRevenue ? '-' : (form.manifest||''),
+    haisha:'ext',
+    driver:'',
+    vType:form.vType||'', vNumber:form.vNumber||'',
+    haishiShift:effectiveShiftExt||'', haishiAmount,
+    workerName:'', workerVType:'', workerVNumber:'', vehicleAmount:0,
+    volumeM3: form.volumeM3 ? parseFloat(form.volumeM3) : null,
+  };
+  if (editingIdx !== null) {
+    const items = [...wasteItems]; items[editingIdx] = newItem;
+    return normalizeHaishiAmounts(items);
+  }
+  return normalizeHaishiAmounts([...wasteItems, newItem]);
+}
+
 function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editReport, onUpdate, unitPricesByVendor = {} }) {
   const isEditMode = !!editReport;
   // 業者ごとの単価表（ワイエム・入間緑化開発・石坂(積保)・ミダック）。読めない・行がない業者は空 → 種類は自由入力・処分費は手入力のまま
@@ -3914,7 +4192,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
   const [memoText, setMemoText] = useState(isEditMode ? (editReport.memo || '') : '');
   const [photoAccordion, setPhotoAccordion] = useState(false);
   // ★ 半日追加
-  const unitPrices = { inHouseDaytime: 25000, inHouseNighttime: 35000, inHouseNightLoading: 25000, inHouseHalfDay: 12500, outsourcingDaytime: 25000, outsourcingNighttime: 30000 };
+  const unitPrices = REPORT_LABOR_PRICES; // 単価は画面の外（日報の行の作り方）に置いている
   // ★ dept追加
   const [wForm, setWForm] = useState({ name:'', start:'', end:'', shift:'daytime', dept:'k1' });
   const [oForm, setOForm] = useState({ company:'', count:'', shift:'daytime', start:'', end:'' });
@@ -3962,8 +4240,6 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
   const [wasteTab, setWasteTab] = useState('self');
   // ★ タブごとの mode (処分=cost / 売上=revenue) を独立管理
   const [wasteModeByTab, setWasteModeByTab] = useState({ self:'cost', env:'cost', ext:'cost' });
-  const ENV_PRICES = { day:20000, night:30000 };
-  const EXT_PRICES = { day:22000, night:32000 };
 
   useEffect(() => { window.scrollTo({ top: 0, behavior: 'instant' }); }, [currentStep]);
 
@@ -3998,7 +4274,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     }
     // 車両
     if (vForm && vForm.type) {
-      newWorkDetails = {...newWorkDetails, vehicles:[...(newWorkDetails.vehicles||[]), {...vForm, amount: VEHICLE_UNIT_PRICES[vForm.type]||0}]};
+      newWorkDetails = {...newWorkDetails, vehicles:[...(newWorkDetails.vehicles||[]), makeVehicleRow(vForm)]};
       setVForm({type:'',number:'',driver:''});
     }
     // 重機（行をタップ中なら、新しい行は足さずにその行を上書きする）
@@ -4051,7 +4327,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
       if (vForm && vForm.type) {
         finalWorkDetails = {
           ...finalWorkDetails,
-          vehicles: [...(finalWorkDetails.vehicles||[]), {...vForm, amount: VEHICLE_UNIT_PRICES[vForm.type]||0}]
+          vehicles: [...(finalWorkDetails.vehicles||[]), makeVehicleRow(vForm)]
         };
       }
       // 機械フォーム自動追加 (種類があれば)。行をタップ中なら、足さずにその行を上書きする
@@ -4100,27 +4376,19 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     }
   };
 
-  // ★ シフト別単価（半日追加）
-  const getShiftAmount = (shift) => {
-    if (shift === 'nighttime') return unitPrices.inHouseNighttime;
-    if (shift === 'nightLoading') return unitPrices.inHouseNightLoading;
-    if (shift === 'halfDay') return unitPrices.inHouseHalfDay;
-    return unitPrices.inHouseDaytime;
-  };
-  const getShiftCount = (shift) => (shift === 'halfDay' ? 0.5 : 1);
+  // ★ シフト別単価（半日追加）。決め方は画面の外（inHouseShiftAmount / inHouseShiftCount）
+  const getShiftAmount = inHouseShiftAmount;
 
   const addWorker = () => {
     const actualName = wForm.name.trim();
     if (!actualName) return;
-    const count = getShiftCount(wForm.shift);
-    const amount = getShiftAmount(wForm.shift);
     if (editingWIdx !== null) {
       const list = [...workDetails.inHouseWorkers];
-      list[editingWIdx] = {...wForm, count, amount};
+      list[editingWIdx] = makeInHouseWorkerRow(wForm);
       setWorkDetails({...workDetails, inHouseWorkers: list});
       setEditingWIdx(null);
     } else {
-      setWorkDetails({...workDetails, inHouseWorkers:[...workDetails.inHouseWorkers,{...wForm, count, amount}]});
+      setWorkDetails({...workDetails, inHouseWorkers:[...workDetails.inHouseWorkers,makeInHouseWorkerRow(wForm)]});
     }
     setWForm({name:'',start:'',end:'',shift:'daytime',dept:currentDept});
   };
@@ -4137,22 +4405,20 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
   const applyWFormToWorkers = (list) => applyFormToRows(list, {
     editingIdx: editingWIdx, form: wForm, loaded: wFormLoadedRef.current,
     isValid: !!(wForm.name || '').trim(),
-    makeRow: () => ({...wForm, count: getShiftCount(wForm.shift), amount: getShiftAmount(wForm.shift)}),
+    makeRow: () => makeInHouseWorkerRow(wForm),
   });
   const addOutsource = () => {
     const actualCompany = oForm.company.trim();
     if (!actualCompany) return;
     const count = parseFloat(oForm.count) || 0;
     if (count <= 0) return;
-    const basePrice = oForm.shift==='nighttime'?unitPrices.outsourcingNighttime:unitPrices.outsourcingDaytime;
-    const amount = count * basePrice;
     if (editingOIdx !== null) {
       const list = [...workDetails.outsourcingLabor];
-      list[editingOIdx] = {...oForm, count, amount};
+      list[editingOIdx] = makeOutsourcingRow(oForm);
       setWorkDetails({...workDetails, outsourcingLabor: list});
       setEditingOIdx(null);
     } else {
-      setWorkDetails({...workDetails, outsourcingLabor:[...workDetails.outsourcingLabor,{...oForm,count,amount}]});
+      setWorkDetails({...workDetails, outsourcingLabor:[...workDetails.outsourcingLabor,makeOutsourcingRow(oForm)]});
     }
     setOForm({company:'',count:'',shift:'daytime',start:'',end:''});
   };
@@ -4172,29 +4438,27 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
   const applyOFormToOutsourcing = (list) => {
     const company = (oForm.company || '').trim();
     const count = parseFloat(oForm.count) || 0;
-    const basePrice = oForm.shift === 'nighttime' ? unitPrices.outsourcingNighttime : unitPrices.outsourcingDaytime;
-    const amount = count * basePrice;
     if (editingOIdx !== null && list[editingOIdx]) {
       const loaded = oFormLoadedRef.current;
       const unchanged = !!loaded && ['company','count','shift','start','end'].every(k => String(oForm[k] ?? '') === String(loaded[k] ?? ''));
       if (unchanged) return { list, used: true };
       if (!company || count <= 0) return { list, used: false };
       const next = [...list];
-      next[editingOIdx] = {...oForm, count, amount};
+      next[editingOIdx] = makeOutsourcingRow(oForm);
       return { list: next, used: true };
     }
     if (!company || count <= 0) return { list, used: false };
-    return { list: [...list, {...oForm, count, amount}], used: true };
+    return { list: [...list, makeOutsourcingRow(oForm)], used: true };
   };
   const addVehicle = () => {
     if (!vForm.type) return;
     if (editingVIdx !== null) {
       const list = [...workDetails.vehicles];
-      list[editingVIdx] = {...vForm, amount: VEHICLE_UNIT_PRICES[vForm.type]||0};
+      list[editingVIdx] = makeVehicleRow(vForm);
       setWorkDetails({...workDetails, vehicles: list});
       setEditingVIdx(null);
     } else {
-      setWorkDetails({...workDetails, vehicles:[...workDetails.vehicles,{...vForm,amount:VEHICLE_UNIT_PRICES[vForm.type]||0}]});
+      setWorkDetails({...workDetails, vehicles:[...workDetails.vehicles,makeVehicleRow(vForm)]});
     }
     setVForm({type:'',number:'',driver:''});
   };
@@ -4208,11 +4472,11 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     if (!mForm.type) return;
     if (editingMIdx !== null) {
       const list = [...workDetails.machinery];
-      list[editingMIdx] = {type: mForm.type, unitPrice: parseFloat(mForm.price)||0};
+      list[editingMIdx] = makeMachineryRow(mForm);
       setWorkDetails({...workDetails, machinery: list});
       setEditingMIdx(null);
     } else {
-      setWorkDetails({...workDetails, machinery:[...workDetails.machinery,{type:mForm.type,unitPrice:parseFloat(mForm.price)||0}]});
+      setWorkDetails({...workDetails, machinery:[...workDetails.machinery,makeMachineryRow(mForm)]});
     }
     setMForm({type:'',price:''});
   };
@@ -4228,7 +4492,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
   const applyMFormToMachinery = (list) => applyFormToRows(list, {
     editingIdx: editingMIdx, form: mForm, loaded: mFormLoadedRef.current,
     isValid: !!mForm.type,
-    makeRow: () => ({type: mForm.type, unitPrice: parseFloat(mForm.price)||0}),
+    makeRow: () => makeMachineryRow(mForm),
   });
   const loadExpenseForEdit = (i) => {
     const e = (workDetails.dailyExpenses || [])[i];
@@ -4243,12 +4507,10 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
   //  上書きのときは、その行のほかの項目は残す（「＋ 追加する」と同じ）
   const applyExpFormToExpenses = (list) => {
     const name = (expForm.name || '').trim();
-    const amount = parseFloat(expForm.amt) || 0;
-    const kubun = expKubun || guessCostKubun(name);
     return applyFormToRows(list, {
       editingIdx: editingExpIdx, form: {...expForm, kubun: expKubun}, loaded: expFormLoadedRef.current,
       isValid: !!name,
-      makeRow: (prev) => (prev ? {...prev, name, amount, kubun} : {name, amount, kubun}),
+      makeRow: (prev) => makeExpenseRow(expForm, expKubun, prev),
     });
   };
   // ※ envForm / extForm の入力UIは未実装のため、addEnv / addExt は削除しました
@@ -4299,37 +4561,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     setScrapForm({type:'金属くず',buyer:'',qty:'',unit:'kg',price:'',manifest:'',volumeM3:'',workerName:'',workerVType:'',workerVNumber:''});
   };
 
-  // ★ wasteItems の配車費を付け直す（行の追加・上書き・削除のあと）
-  //   ・例外金額（手入力）の行は金額を変えない
-  //   ・ワイエム配車でマニフェストNo.がある行は、マニフェストNo.だけで判定する（1台＝マニ1枚）。
-  //     同じマニフェストNo.の1行目だけ配車費を付け、2行目以降は0。違うマニフェストNo.なら別に付ける
-  //   ・環境課配車と、マニフェストNo.が空欄のワイエム配車は、車両（運転者・車種・車番・昼夜）で判定する。
-  //     同じ配車の1行目だけ配車費を付け、2行目以降は0
-  const normalizeHaishiAmounts = (items) => {
-    const chargedSlots = new Set();        // 配車費を付けた配車（kind+運転者+車種+車番+昼夜）
-    const chargedExtManifests = new Set(); // 配車費を付けたワイエム配車のマニフェストNo.
-    return items.map(it => {
-      if (!it) return it;
-      const kind = it.haisha || it.kind || '';
-      if (kind !== 'env' && kind !== 'ext') return it;
-      const prices = kind === 'env' ? ENV_PRICES : EXT_PRICES;
-      const slot = `${kind}|${it.driver||''}|${it.vType||''}|${it.vNumber||''}|${it.haishiShift||''}`;
-      const manifest = kind === 'ext' ? extManifestKey(it) : '';
-      if (isHaishiOverrideItem(it)) {
-        if (manifest) chargedExtManifests.add(manifest);
-        return it;
-      }
-      if (manifest) {
-        if (chargedExtManifests.has(manifest)) return { ...it, haishiAmount: 0 };
-        chargedExtManifests.add(manifest);
-        chargedSlots.add(slot);
-        return { ...it, haishiAmount: prices[it.haishiShift] || 0 };
-      }
-      if (chargedSlots.has(slot)) return { ...it, haishiAmount: 0 };
-      chargedSlots.add(slot);
-      return { ...it, haishiAmount: prices[it.haishiShift] || 0 };
-    });
-  };
+  // ★ wasteItems の配車費の付け直しは、画面の外の normalizeHaishiAmounts を使う（日報の行の作り方）
 
   // 行を追加・上書きしたあとのフォーム。
   // 産廃処分で新しい行を追加したときは、処分先・マニNo.・担当者/車両を引き継ぐ（指示書 3-4）
@@ -4339,186 +4571,34 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     return blankWasteForm(wasteTab, mode);
   };
 
-  // ★ 4タブ用の追加関数群
+  // ★ 4タブ用の追加関数群（行の作り方は画面の外の applySelfWasteForm / applyEnvWasteForm / applyExtWasteForm）
+  // 足した・上書きした行を一覧に入れ、入力欄を次の入力に向けて戻す
+  const commitWasteRows = (next) => {
+    if (!next) return;
+    const wasOverwrite = editingWasteIdx !== null;
+    setWasteItems(next);
+    if (wasOverwrite) setEditingWasteIdx(null);
+    setWasteForm(prev => resetWasteFormAfterAdd(prev, wasOverwrite));
+  };
   // 自社運搬 (担当者+車両、配車費なし) - 処分/道具車/売上モード対応
-  const addSelfWaste = () => {
-    // ★ 道具車/空車対応: 車種が入っていれば、種類・処分先・数量なしでも追加OK
-    const isToolMode = (wasteModeByTab[wasteTab]||'cost') === 'tool';
-    const hasWaste = wasteForm.type && wasteForm.disposal && wasteForm.qty;
-    const hasVehicle = wasteForm.workerVType;
-    if (!isToolMode && !hasWaste && !hasVehicle) return;
-    if (isToolMode && !wasteForm.workerVType) return;
-    const qty = parseFloat(wasteForm.qty)||0, price = parseFloat(wasteForm.price)||0;
-    const workerVehicleAmount = VEHICLE_UNIT_PRICES[wasteForm.workerVType] || 0;
-    const isRevenue = (wasteModeByTab[wasteTab]||'cost') === 'revenue';
-
-    // ★ 編集中は現在のフォーム値を尊重し、新規追加時だけ重複判定を行う
-    const computeIsSwap = () => {
-      if (editingWasteIdx !== null) return wasteForm.isSwap === true;
-      const workerName = (wasteForm.workerName||'').trim();
-      if (!workerName || !wasteForm.workerVType) return false;
-      const existingWaste = wasteItems.some((w, i) => i !== editingWasteIdx && w.workerName === workerName && w.workerVType);
-      const existingScrap = scrapItems.some((s, i) => i !== editingScrapIdx && s.workerName === workerName && s.workerVType);
-      return existingWaste || existingScrap;
-    };
-    const computedIsSwap = computeIsSwap();
-
-    const isOutsourceVehicle = wasteSelfDept === 'out';
-    const newItem = {
-      kind: isToolMode ? 'tool' : 'self',
-      isScrap: isRevenue,
-      isToolVehicle: isToolMode, // ★ 道具車フラグ
-      isOutsource: isOutsourceVehicle, // ★ 外注車フラグ (個人名なし、車番手入力)
-      material: isToolMode ? '道具車' : wasteForm.type,
-      disposalSite: isToolMode ? '' : wasteForm.disposal,
-      quantity: isToolMode ? 0 : qty,
-      ...wastePriceFields(wasteForm),
-      amount: isToolMode ? 0 : (isRevenue ? -Math.abs(price) : price),
-      manifestNumber: isToolMode ? '' : (isRevenue ? '-' : (wasteForm.manifest||'')),
-      haisha:'', haishiAmount:0,
-      workerName: isOutsourceVehicle ? '' : (wasteForm.workerName||''),
-      workerVType:wasteForm.workerVType||'',
-      workerVNumber:wasteForm.workerVNumber||'',
-      vehicleAmount:workerVehicleAmount,
-      volumeM3: wasteForm.volumeM3 ? parseFloat(wasteForm.volumeM3) : null,
-      isSwap: isOutsourceVehicle ? false : computedIsSwap, // ★ 外注は乗り換え判定対象外
-    };
-    if (editingWasteIdx !== null) {
-      const items = [...wasteItems]; items[editingWasteIdx] = newItem;
-      setWasteItems(normalizeSwapFlags(items)); setEditingWasteIdx(null);
-    } else {
-      setWasteItems([...wasteItems, newItem]);
-    }
-    setWasteForm(prev => resetWasteFormAfterAdd(prev, editingWasteIdx !== null));
-  };
+  const addSelfWaste = () => commitWasteRows(applySelfWasteForm({
+    wasteItems, scrapItems, form: wasteForm, mode: wasteModeByTab[wasteTab] || 'cost',
+    editingIdx: editingWasteIdx, editingScrapIdx, dept: wasteSelfDept,
+  }));
   // 環境課配車 (運転者+車両+シフト + 産廃情報)
-  const addEnvWaste = () => {
-    if (!wasteForm.type||!wasteForm.disposal||!wasteForm.qty) return;
-    if (!wasteForm.driver) return;
-    // ★ シフト未選択時、同配車の既存シフトを自動継承
-    let effectiveShift = wasteForm.haishiShift;
-    if (!effectiveShift) {
-      const existing = wasteItems.find((it,idx)=>
-        idx !== editingWasteIdx &&
-        (it.haisha==='env' || it.kind==='env') &&
-        (it.driver||'') === (wasteForm.driver||'') &&
-        (it.vType||'') === (wasteForm.vType||'') &&
-        (it.vNumber||'') === (wasteForm.vNumber||'')
-      );
-      if (existing) effectiveShift = existing.haishiShift;
-      else return; // シフト未選択かつ既存もない場合は中止
-    }
-    const qty = parseFloat(wasteForm.qty)||0, price = parseFloat(wasteForm.price)||0;
-    // ★ 同配車(運転者+車両+シフト)が既に計上されているか判定
-    const alreadyCounted = wasteItems.some((it,idx)=>
-      idx !== editingWasteIdx &&
-      (it.haisha==='env' || it.kind==='env') &&
-      (it.driver||'') === (wasteForm.driver||'') &&
-      (it.vType||'') === (wasteForm.vType||'') &&
-      (it.vNumber||'') === (wasteForm.vNumber||'') &&
-      it.haishiShift === effectiveShift
-    );
-    const haishiAmount = alreadyCounted ? 0 : (ENV_PRICES[effectiveShift] || 0);
-    const isRevenue = (wasteModeByTab[wasteTab]||'cost') === 'revenue';
-    const newItem = {
-      kind:'env',
-      isScrap: isRevenue,
-      material:wasteForm.type, disposalSite:wasteForm.disposal,
-      quantity:qty, ...wastePriceFields(wasteForm),
-      amount: isRevenue ? -Math.abs(price) : price,
-      manifestNumber: isRevenue ? '-' : (wasteForm.manifest||''),
-      haisha:'env',
-      driver:wasteForm.driver,
-      vType:wasteForm.vType||'', vNumber:wasteForm.vNumber||'',
-      haishiShift:effectiveShift, haishiAmount,
-      workerName:'', workerVType:'', workerVNumber:'', vehicleAmount:0,
-      volumeM3: wasteForm.volumeM3 ? parseFloat(wasteForm.volumeM3) : null,
-    };
-    if (editingWasteIdx !== null) {
-      const items = [...wasteItems]; items[editingWasteIdx] = newItem;
-      setWasteItems(normalizeHaishiAmounts(items)); setEditingWasteIdx(null);
-    } else {
-      setWasteItems(normalizeHaishiAmounts([...wasteItems, newItem]));
-    }
-    setWasteForm(prev => resetWasteFormAfterAdd(prev, editingWasteIdx !== null));
-  };
+  const addEnvWaste = () => commitWasteRows(applyEnvWasteForm({
+    wasteItems, form: wasteForm, mode: wasteModeByTab[wasteTab] || 'cost', editingIdx: editingWasteIdx,
+  }));
   // ★ ワイエム配車: 同じマニフェストNo.の配車費をすでに計上している行（この行より前）
-  const findExtManifestCountedBy = (form) => {
-    const manifest = String(form.manifest || '').trim();
-    if (!manifest || (form.mode || 'cost') !== 'cost') return null;
-    const limit = editingWasteIdx !== null ? editingWasteIdx : wasteItems.length;
-    return wasteItems.find((it, j) => j < limit && detectKind(it) === 'ext' && extManifestKey(it) === manifest) || null;
-  };
+  const findExtManifestCountedBy = (form) => findExtManifestCountedByIn(wasteItems, form, editingWasteIdx);
   // ワイエム配車 (シフト or 例外金額 + 車両任意 + 産廃情報)
-  const addExtWaste = () => {
-    if (!wasteForm.type||!wasteForm.disposal||!wasteForm.qty) return;
-    const isRevenue = (wasteModeByTab[wasteTab]||'cost') === 'revenue';
-    const hasManifest = !isRevenue && !!String(wasteForm.manifest||'').trim();
-    // 例外金額の行は、同じマニフェストNo.でも金額をそのまま使う
-    const manifestCountedBy = wasteForm.haishiOverride ? null : findExtManifestCountedBy(wasteForm);
-    // ★ シフト/例外金額未選択時、同じマニフェストNo.の行 → 同配車の既存シフトの順で自動継承
-    let effectiveShiftExt = wasteForm.haishiShift;
-    if (!wasteForm.haishiOverride && !effectiveShiftExt) {
-      const existing = manifestCountedBy || wasteItems.find((it,idx)=>
-        idx !== editingWasteIdx &&
-        (it.haisha==='ext' || it.kind==='ext') &&
-        (it.vType||'') === (wasteForm.vType||'') &&
-        (it.vNumber||'') === (wasteForm.vNumber||'') &&
-        !it.haishiOverride
-      );
-      if (existing) effectiveShiftExt = existing.haishiShift;
-      else return;
-    }
-    const qty = parseFloat(wasteForm.qty)||0, price = parseFloat(wasteForm.price)||0;
-    // ★ 同配車(車両+シフト)が既に計上されているか判定 (例外金額・マニフェストNo.がある行は対象外)
-    const alreadyCountedExt = !wasteForm.haishiOverride && !hasManifest && wasteItems.some((it,idx)=>
-      idx !== editingWasteIdx &&
-      (it.haisha==='ext' || it.kind==='ext') &&
-      (it.vType||'') === (wasteForm.vType||'') &&
-      (it.vNumber||'') === (wasteForm.vNumber||'') &&
-      it.haishiShift === effectiveShiftExt &&
-      !it.haishiOverride
-    );
-    const haishiAmount = wasteForm.haishiOverride
-      ? (parseFloat(wasteForm.haishiPrice)||0)
-      : ((manifestCountedBy || alreadyCountedExt) ? 0 : (EXT_PRICES[effectiveShiftExt] || 0));
-    const newItem = {
-      kind:'ext',
-      // ★ 例外金額の行に印を残す（印がないと配車費の付け直しで 0 に戻ってしまっていた）
-      haishiOverride: wasteForm.haishiOverride === true,
-      isScrap: isRevenue,
-      material:wasteForm.type, disposalSite:wasteForm.disposal,
-      quantity:qty, ...wastePriceFields(wasteForm),
-      amount: isRevenue ? -Math.abs(price) : price,
-      manifestNumber: isRevenue ? '-' : (wasteForm.manifest||''),
-      haisha:'ext',
-      driver:'',
-      vType:wasteForm.vType||'', vNumber:wasteForm.vNumber||'',
-      haishiShift:effectiveShiftExt||'', haishiAmount,
-      workerName:'', workerVType:'', workerVNumber:'', vehicleAmount:0,
-      volumeM3: wasteForm.volumeM3 ? parseFloat(wasteForm.volumeM3) : null,
-    };
-    if (editingWasteIdx !== null) {
-      const items = [...wasteItems]; items[editingWasteIdx] = newItem;
-      setWasteItems(normalizeHaishiAmounts(items)); setEditingWasteIdx(null);
-    } else {
-      setWasteItems(normalizeHaishiAmounts([...wasteItems, newItem]));
-    }
-    setWasteForm(prev => resetWasteFormAfterAdd(prev, editingWasteIdx !== null));
-  };
+  const addExtWaste = () => commitWasteRows(applyExtWasteForm({
+    wasteItems, form: wasteForm, mode: wasteModeByTab[wasteTab] || 'cost', editingIdx: editingWasteIdx,
+  }));
 
-  const detectKind = (w) => {
-    if (w.haisha === 'env') return 'env';
-    if (w.haisha === 'ext') return 'ext';
-    if (w.kind === 'env') return 'env';
-    if (w.kind === 'ext') return 'ext';
-    return 'self';
-  };
+  const detectKind = detectWasteKind;
   // ★ スクラップ(売上)判定 - kind とは独立した属性
-  const isScrap = (w) => {
-    if (!w) return false;
-    return w.isScrap === true || (w.amount || 0) < 0 || w.manifestNumber === '-' || w.kind === 'scrap';
-  };
+  const isScrap = isScrapWasteRow;
   // ★ 編集用: wasteItem を form にロード (mode 復元あり)
   const loadWasteForEdit = (idx) => {
     const w = wasteItems[idx];
@@ -4532,29 +4612,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     if (kind === 'self' || kind === 'tool') {
       if (w.isOutsource === true) setWasteSelfDept('out');
     }
-    setWasteForm({
-      mode: scrap ? 'revenue' : 'cost',
-      type:w.material, disposal:w.disposalSite,
-      qty:String(w.quantity), unit: scrap ? 'kg' : (w.unit||'㎥'),
-      price:String(Math.abs(w.amount||0)),  // 表示は絶対値
-      manifest:(w.manifestNumber==='-'?'':w.manifestNumber||''),
-      haisha:w.haisha||'',
-      driver:w.driver||'', vType:w.vType||'', vNumber:w.vNumber||'',
-      // 例外金額の行は金額ごと開く（印のない古い行も、シフトなしで金額があれば例外金額とみなす）
-      haishiShift:w.haishiShift||'',
-      haishiOverride: kind === 'ext' && isHaishiOverrideItem(w),
-      haishiPrice: kind === 'ext' && isHaishiOverrideItem(w) ? String(w.haishiAmount||0) : '',
-      workerName:w.workerName||'', workerVType:w.workerVType||'', workerVNumber:w.workerVNumber||'',
-      volumeM3: w.volumeM3 ? String(w.volumeM3) : '',
-      isSwap: w.isSwap === true,
-      // priceSource がない既存の行は手入力扱い（金額を勝手に計算し直さない。指示書 3-6）
-      priceSource: w.priceSource === 'master' ? 'master' : 'manual',
-      priceOverride: w.priceOverride === true,
-      unitPrice: w.priceSource === 'master' ? (Number(w.unitPrice) || 0) : 0,
-      // 単価表のある処分先で、表にない品名なら「その他（直接入力）」として開く
-      typeCustom: !scrap && !!masterMapFor(w.disposalSite, priceMaps) && !!w.material && !masterMapFor(w.disposalSite, priceMaps).has(w.material),
-      carried: false,
-    });
+    setWasteForm(wasteRowToForm(w, priceMaps));
   };
   // ★ 編集キャンセル
   const cancelEdit = () => {
@@ -5095,16 +5153,14 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
             <CostKubunPicker id="exp-kubun" name={expForm.name} value={expKubun} onChange={setExpKubun} />
             <AddBtn onClick={()=>{
               const name=(expForm.name||'').trim();
-              const amt=parseFloat(expForm.amt)||0;
               if(!name) return;
-              const kubun = expKubun || guessCostKubun(name);
               if (editingExpIdx !== null) {
                 const list = [...(workDetails.dailyExpenses||[])];
-                list[editingExpIdx] = {...list[editingExpIdx], name, amount: amt, kubun};
+                list[editingExpIdx] = makeExpenseRow(expForm, expKubun, list[editingExpIdx]);
                 setWorkDetails({...workDetails, dailyExpenses: list});
                 setEditingExpIdx(null);
               } else {
-                setWorkDetails({...workDetails,dailyExpenses:[...(workDetails.dailyExpenses||[]),{name,amount:amt,kubun}]});
+                setWorkDetails({...workDetails,dailyExpenses:[...(workDetails.dailyExpenses||[]),makeExpenseRow(expForm, expKubun, null)]});
               }
               setExpForm({name:'', amt:''});
               setExpKubun('');
@@ -9512,6 +9568,244 @@ function ChatPage({ sites, currentUser, selectedSite, onSelectSite, onNavigate }
 }
 
 
+// ========== 案件・日報の保存の中身（設定・編集／日報入力の画面と、貼り付け・書き出しで共通） ==========
+// 案件情報の空の状態（呼ぶたびに新しく作る）
+const makeDefaultProjectInfo = () => ({
+  projectId: '', projectNumber: '', projectName: '', client: '', workLocation: '',
+  salesPerson: '', siteManager: '', startDate: '', endDate: '',
+  contractType: 'フェイス', contractAmount: '', additionalAmount: '', billingAmount: '', status: '着工前・進行中',
+  invoiceMonth: '', // 請求月 'YYYY-MM'
+  // DBから読んだときの値（保存のときに「完了以外→完了」「請求月を新しく入れた」を見分ける）
+  savedStatus: '', savedInvoiceMonth: '',
+  savedContractType: null, // DBの請負区分（null のままなら、発注者から決めた値を見せている）
+  billingFilledFromEstimate: '', // 完了でDBの請求金額が空のとき、見せるために入れた見積＋追加（入れていなければ空）
+  // 予想（project_info.forecast）。forecast＝DBから読んだ値（原価分析の「予想と実績」で使う）、
+  // forecastForm＝「予想（原価メモ）」の入力欄の文字、forecastFormSaved＝開いたとき（保存したとき）の入力欄の文字
+  forecast: null, forecastForm: forecastToForm(null), forecastFormSaved: forecastToForm(null),
+  // 原価メモ（project_info.cost_memo）。costMemo＝DBから読んだ値（ホームの原価メモで使う）、
+  // costMemoText＝「原価メモ（貼り付け）」の入力欄の文字、costMemoTextSaved＝開いたとき（保存したとき）の入力欄の文字
+  costMemo: null, costMemoText: '', costMemoTextSaved: '',
+  // 答え合わせ（project_info.answer_check）。answerCheck＝DBから読んだ値（原価分析の「予想と実績」で使う）、
+  // answerDraftText＝「答え合わせの下書き（貼り付け）」の入力欄の文字、answerDraftTextSaved＝開いたとき（保存したとき）の入力欄の文字
+  answerCheck: null, answerDraftText: '', answerDraftTextSaved: '',
+  discharger: '', contractedDisposalSites: [], transferCost: '', leaseCost: '', materialsCost: '',
+  siteTsubo: '', siteUseType: '', workCondition: '',
+  outsourcingItems: [], sgaItems: [], manifestRows: [{disposal:'',transport:'',count:'1'}], manifestDischarger: '', miscItems: [],
+  manifestType: '', manifestIssuer: '', manifestRemarks: '', // マニ伝種類・交付担当者・マニフェストの備考欄
+  paymentDueDate: '', paymentTerms: '', invoiceRecipient: '',
+  subcontractAmount: '', subcontractor: '', subcontractTerms: '', subcontractInvoiceRecipient: '',
+  documentsChecklist: {work:false,paperManifest:false,eManifest:false,treatmentContract:false,estimateContract:false,signboard:false,preInvoice:false,postInvoice:false,safetyDocs:false}
+});
+
+// DBや貼り付けから作った案件情報に、空の状態の項目を足して形をそろえる
+const normalizeProjectInfo = (overrides = {}, siteName = '') => {
+  const defaultProjectInfo = makeDefaultProjectInfo();
+  const safeChecklist = { ...defaultProjectInfo.documentsChecklist, ...(overrides.documentsChecklist || {}) };
+  const safeManifestRows = Array.isArray(overrides.manifestRows) && overrides.manifestRows.length > 0
+    ? overrides.manifestRows
+    : (Array.isArray(overrides.manifest_entries) && overrides.manifest_entries.length > 0 ? overrides.manifest_entries : [{disposal:'',transport:'',count:'1'}]);
+  return {
+    ...defaultProjectInfo,
+    ...overrides,
+    projectName: overrides.projectName || siteName || defaultProjectInfo.projectName,
+    status: overrides.status || '着工前・進行中',
+    contractType: overrides.contractType || resolveContractTypeByClient(overrides.client || ''),
+    documentsChecklist: safeChecklist,
+    manifestRows: safeManifestRows,
+    miscItems: Array.isArray(overrides.miscItems) ? overrides.miscItems : [],
+    expenses: Array.isArray(overrides.expenses) ? overrides.expenses : [],
+    contractedDisposalSites: Array.isArray(overrides.contractedDisposalSites) ? overrides.contractedDisposalSites : [],
+    outsourcingItems: Array.isArray(overrides.outsourcingItems) ? overrides.outsourcingItems : [],
+    sgaItems: Array.isArray(overrides.sgaItems) ? overrides.sgaItems : [],
+    siteExpenseItems: Array.isArray(overrides.siteExpenseItems) ? overrides.siteExpenseItems : [],
+    siteTsubo: overrides.siteTsubo ?? '',
+    siteUseType: overrides.siteUseType ?? '',
+    workCondition: overrides.workCondition ?? '',
+  };
+};
+
+// project_info の行 → 画面の案件情報（設定・編集で現場を開くときの読み方）
+const projectInfoFromRow = (d, siteName) => {
+  const rawMiscItems = d.misc_items;
+  const miscItems = rawMiscItems !== undefined && rawMiscItems !== null
+    ? rawMiscItems
+    : [...(d.site_expense_items||[]), ...(d.sga_items||[])];
+  const normalizedStatus = (d.status === '着工前' || d.status === '進行中') ? '着工前・進行中' : (d.status || '着工前・進行中');
+  const estimateBase = (parseFloat(d.contract_amount) || 0) + (parseFloat(d.additional_amount) || 0);
+  // 完了でDBの請求金額が空なら、見積＋追加を請求金額として見せる（画面だけ。開いて保存しただけではDBに書かない）
+  const billingFilledFromEstimate = d.billing_amount == null && normalizedStatus === '完了' ? String(estimateBase) : '';
+  const contractType = d.contract_type || resolveContractTypeByClient(d.client || '');
+  return normalizeProjectInfo({
+    projectId: d.id || '',
+    projectNumber: d.project_number || '',
+    projectName: siteName,
+    workType: d.work_type || '',
+    client: d.client || '',
+    workLocation: d.work_location || '',
+    salesPerson: d.sales_person || '',
+    siteManager: d.site_manager || '',
+    startDate: d.start_date || '',
+    endDate: d.end_date || '',
+    contractType,
+    savedContractType: d.contract_type ?? null,
+    contractAmount: d.contract_amount || '',
+    additionalAmount: d.additional_amount || '',
+    billingAmount: d.billing_amount != null ? String(d.billing_amount) : billingFilledFromEstimate,
+    billingFilledFromEstimate,
+    invoiceMonth: normalizeInvoiceMonth(d.invoice_month),
+    savedInvoiceMonth: normalizeInvoiceMonth(d.invoice_month),
+    status: normalizedStatus,
+    savedStatus: normalizedStatus,
+    discharger: d.discharger || '',
+    transportCompany: d.transport_company || '',
+    contractedDisposalSites: Array.isArray(d.contracted_disposal_sites) ? d.contracted_disposal_sites : [],
+    transferCost: d.transfer_cost || '',
+    leaseCost: d.lease_cost || '',
+    materialsCost: d.materials_cost || '',
+    expenses: Array.isArray(d.expenses) ? d.expenses : [],
+    outsourcingItems: Array.isArray(d.outsourcing_items) ? d.outsourcing_items : [],
+    sgaItems: Array.isArray(d.sga_items) ? d.sga_items : [],
+    siteExpenseItems: Array.isArray(d.site_expense_items) ? d.site_expense_items : [],
+    miscItems,
+    manifestRows: Array.isArray(d.manifest_entries) && d.manifest_entries.length > 0 ? d.manifest_entries : [{disposal:'',transport:'',count:'1'}],
+    manifestDischarger: d.manifest_discharger || d.discharger || '',
+    manifestType: d.manifest_type || '',       // マニ伝種類（紙マニフェスト／電子マニフェスト）
+    manifestIssuer: d.manifest_issuer || '',   // 交付担当者
+    manifestRemarks: d.manifest_remarks || '', // マニフェストの備考欄
+    completionDate: d.completion_date || '',
+    siteAreaM2: d.site_area_m2 != null ? String(d.site_area_m2) : '',
+    siteTsubo: d.site_tsubo != null ? String(d.site_tsubo) : '',
+    siteUseType: d.site_use_type || '',
+    workCondition: d.work_condition || '',
+    paymentDueDate: d.payment_due_date || '',
+    paymentTerms: d.payment_terms || '',
+    invoiceRecipient: d.invoice_recipient || '',
+    subcontractAmount: d.subcontract_amount != null ? String(d.subcontract_amount) : '',
+    subcontractor: d.subcontractor || '',
+    subcontractTerms: d.subcontract_terms || '',
+    subcontractInvoiceRecipient: d.subcontract_invoice_recipient || '',
+    documentsChecklist: d.documents_checklist || {work:false,paperManifest:false,eManifest:false,treatmentContract:false,estimateContract:false,signboard:false,preInvoice:false,postInvoice:false,safetyDocs:false},
+    forecast: d.forecast ?? null, // 予想（原価分析の「予想と実績」で使う。欄が無いDBでは null＝予想なし）
+    forecastForm: forecastToForm(d.forecast),
+    forecastFormSaved: forecastToForm(d.forecast),
+    costMemo: d.cost_memo ?? null, // 原価メモ（欄が無いDBでは null＝原価メモなし）
+    costMemoText: costMemoToText(d.cost_memo),
+    costMemoTextSaved: costMemoToText(d.cost_memo),
+    answerCheck: d.answer_check ?? null, // 答え合わせ（割り振り・チェック・確認済み・下書き。欄が無いDBでは null）
+    answerDraftText: answerDraftToText(d.answer_check),
+    answerDraftTextSaved: answerDraftToText(d.answer_check),
+  }, siteName);
+};
+
+// 請負区分を保存するか（DBに値があるときか、発注者から決まる値と違う値を選んだときだけ送る）
+// （DBが null で選び直していなければ null のまま。読むときは null なら発注者から決めるので、見え方は同じ）
+const contractTypeToWrite = (info) => {
+  const value = info.contractType || resolveContractTypeByClient(info.client || '');
+  const write = info.savedContractType != null || value !== resolveContractTypeByClient(cleanClientName(info.client));
+  return { value, write };
+};
+
+// 画面の案件情報 → project_info の欄（設定・編集の「保存」で送る欄）。
+// 請求月・請求金額・予想・原価メモ・答え合わせは、呼び出し側で足す。請負区分を送らないときは呼び出し側で消す
+const projectInfoToColumns = (projectInfo, siteName, contractTypeValue) => ({
+    site_name: siteName,
+    project_number: projectInfo.projectNumber || '',
+    work_type: projectInfo.workType || '',
+    client: cleanClientName(projectInfo.client), // 半角カナを全角に、「株式会社」などを取り、前後の空白を取って保存
+    work_location: projectInfo.workLocation || '',
+    sales_person: projectInfo.salesPerson || '',
+    site_manager: projectInfo.siteManager || '',
+    start_date: projectInfo.startDate || '',
+    end_date: projectInfo.endDate || '',
+    contract_type: contractTypeValue,
+    contract_amount: parseFloat(projectInfo.contractAmount) || 0,
+    additional_amount: parseFloat(projectInfo.additionalAmount) || 0,
+    status: projectInfo.status || '着工前・進行中',
+    discharger: projectInfo.manifestDischarger || '',
+    transport_company: (projectInfo.manifestRows||[]).map(r=>r.transport).filter(Boolean).join(','),
+    contracted_disposal_sites: [...new Set((projectInfo.manifestRows||[]).map(r=>r.disposal).filter(Boolean))],
+    transfer_cost: parseFloat(projectInfo.transferCost) || 0,
+    lease_cost: parseFloat(projectInfo.leaseCost) || 0,
+    materials_cost: parseFloat(projectInfo.materialsCost) || 0,
+    expenses: projectInfo.expenses || [],
+    outsourcing_items: projectInfo.outsourcingItems || [],
+    sga_items: projectInfo.sgaItems || [],
+    site_expense_items: projectInfo.siteExpenseItems || [],
+    // 0件でも [] を保存する（送らないとDBの古い一覧が残り、全部消しても次に開くと戻ってくる）
+    misc_items: Array.isArray(projectInfo.miscItems) ? projectInfo.miscItems : [],
+    manifest_entries: projectInfo.manifestRows || [],
+    manifest_discharger: projectInfo.manifestDischarger || '',
+    manifest_type: projectInfo.manifestType || '',       // マニ伝種類（未選択は空の文字）
+    manifest_issuer: projectInfo.manifestIssuer || '',   // 交付担当者
+    manifest_remarks: projectInfo.manifestRemarks || '', // マニフェストの備考欄
+    site_area_m2: projectInfo.siteAreaM2 ? parseFloat(projectInfo.siteAreaM2) : null,
+    payment_due_date: projectInfo.paymentDueDate || '',
+    payment_terms: projectInfo.paymentTerms || '',
+    invoice_recipient: projectInfo.invoiceRecipient || '',
+    subcontract_amount: projectInfo.subcontractAmount ? parseFloat(projectInfo.subcontractAmount) : null,
+    subcontractor: projectInfo.subcontractor || '',
+    subcontract_terms: projectInfo.subcontractTerms || '',
+    subcontract_invoice_recipient: projectInfo.subcontractInvoiceRecipient || '',
+    documents_checklist: projectInfo.documentsChecklist || null,
+    site_tsubo: projectInfo.siteTsubo ? parseFloat(projectInfo.siteTsubo) : null,
+    site_use_type: projectInfo.siteUseType || null,
+    work_condition: projectInfo.workCondition || null,
+    updated_at: new Date().toISOString(),
+});
+
+// 工事番号を決める（今年の番号のいちばん大きいもの＋1。例 2026-141）
+async function generateProjectNumber() {
+  const currentYear = new Date().getFullYear();
+  const data = await sb('project_info').select('select=project_number');
+  const allNums = Array.isArray(data) ? data.map(d => d.project_number).filter(Boolean) : [];
+  const nums = allNums.filter(num => num && num.startsWith(currentYear + '-')).map(num => { const parts = num.split('-'); return parts.length === 2 ? parseInt(parts[1], 10) : 0; }).filter(num => !isNaN(num));
+  return `${currentYear}-${(Math.max(...nums, 0) + 1).toString().padStart(3, '0')}`;
+}
+
+// 現場を新しく登録する（sites と project_info に1行ずつ）。同じ名前（大文字・小文字と前後の空白は区別しない）があれば登録しない。
+// 設定・編集の「新規現場を追加」と、案件の貼り付けで共通。throwOnError: 登録に失敗したら例外にする（貼り付けで使う）
+// 戻り値: { ok: true, name, projectNumber } / { ok: false, reason: 'empty' | 'duplicate', name, existing }
+async function createSiteRecords(siteName, { throwOnError = false } = {}) {
+  const insertRow = (table, row) => (throwOnError ? sb(table).insertOrThrow(row) : sb(table).insert(row));
+  const normalizedName = String(siteName || '').trim();
+  if (!normalizedName) return { ok: false, reason: 'empty', name: normalizedName };
+
+  const existingSites = await sb('sites').select();
+  const duplicate = (Array.isArray(existingSites) ? existingSites : []).find(s => {
+    const current = String(s?.name ?? '').trim().toLowerCase();
+    return current && current === normalizedName.toLowerCase();
+  });
+  if (duplicate) return { ok: false, reason: 'duplicate', name: normalizedName, existing: duplicate };
+
+  const projectNumber = await generateProjectNumber();
+  await insertRow('sites', { name: normalizedName, project_number: projectNumber, status: '着工前・進行中' });
+  await insertRow('project_info', { site_name: normalizedName, project_number: projectNumber, work_type: '', client: '', work_location: '', sales_person: '', site_manager: '', start_date: '', end_date: '', contract_amount: 0, additional_amount: 0, status: '着工前・進行中', discharger: '', transport_company: '', contracted_disposal_sites: [], transfer_cost: 0, lease_cost: 0, materials_cost: 0, expenses: [] });
+  return { ok: true, name: normalizedName, projectNumber };
+}
+
+// 日報を新しく保存するときに送る中身（日報入力の「保存」と、日報の貼り付けで共通）。更新者は記入者（いなければログインID）
+const buildReportInsertPayload = (siteName, reportData, userId, now) => {
+  const updatedBy = reportData.recorder || userId || '';
+  return { site_name: siteName, date: reportData.date, weather: reportData.weather || '', recorder: reportData.recorder || '', work_details: reportData.workDetails || {}, waste_items: reportData.wasteItems || [], scrap_items: reportData.scrapItems || [], updated_by: updatedBy, updated_at: now, photo_urls: reportData.photoUrls || [], memo: reportData.memo || '' };
+};
+
+// 日報を更新するときに送る中身（日報の編集と、日報の貼り付けで共通）。外注人工の人数は数にそろえる
+const buildReportUpdatePayload = (reportData, userId, now) => {
+  const updatedBy = reportData.recorder || userId || '';
+  const wd = {
+    ...reportData.workDetails,
+    outsourcingLabor: (reportData.workDetails?.outsourcingLabor || []).map(o => ({
+      ...o,
+      count: parseFloat(o.count || o.workers || 0),
+    }))
+  };
+  // ★修正: photo_urls と memo も更新対象に含める（編集時に消失するバグの修正）
+  return { date: reportData.date, weather: reportData.weather || '', recorder: reportData.recorder || '', work_details: wd, waste_items: reportData.wasteItems || [], scrap_items: reportData.scrapItems || [], photo_urls: reportData.photoUrls || [], memo: reportData.memo || '', updated_by: updatedBy, updated_at: now };
+};
+
+// reports の行 → 画面の日報
+const reportFromRow = (r) => ({ id: r.id, siteName: r.site_name, date: r.date, weather: r.weather, recorder: r.recorder, workDetails: r.work_details || {}, wasteItems: r.waste_items || [], scrapItems: r.scrap_items || [], createdAt: r.created_at, updatedBy: r.updated_by || '', updatedAt: r.updated_at || r.created_at || '', photoUrls: r.photo_urls || [], memo: r.memo || '' });
+
 export default function LOGIOApp() {
   // ★ 起動アニメーション: 毎回起動時に表示
   const [showSplash, setShowSplash] = useState(true);
@@ -9543,57 +9837,8 @@ export default function LOGIOApp() {
   const themeSong = useThemeSong();
   useEffect(() => { if (!isLoggedIn) themeSong.stop(); }, [isLoggedIn]);
 
-  const defaultProjectInfo = {
-    projectId: '', projectNumber: '', projectName: '', client: '', workLocation: '',
-    salesPerson: '', siteManager: '', startDate: '', endDate: '',
-    contractType: 'フェイス', contractAmount: '', additionalAmount: '', billingAmount: '', status: '着工前・進行中',
-    invoiceMonth: '', // 請求月 'YYYY-MM'
-    // DBから読んだときの値（保存のときに「完了以外→完了」「請求月を新しく入れた」を見分ける）
-    savedStatus: '', savedInvoiceMonth: '',
-    savedContractType: null, // DBの請負区分（null のままなら、発注者から決めた値を見せている）
-    billingFilledFromEstimate: '', // 完了でDBの請求金額が空のとき、見せるために入れた見積＋追加（入れていなければ空）
-    // 予想（project_info.forecast）。forecast＝DBから読んだ値（原価分析の「予想と実績」で使う）、
-    // forecastForm＝「予想（原価メモ）」の入力欄の文字、forecastFormSaved＝開いたとき（保存したとき）の入力欄の文字
-    forecast: null, forecastForm: forecastToForm(null), forecastFormSaved: forecastToForm(null),
-    // 原価メモ（project_info.cost_memo）。costMemo＝DBから読んだ値（ホームの原価メモで使う）、
-    // costMemoText＝「原価メモ（貼り付け）」の入力欄の文字、costMemoTextSaved＝開いたとき（保存したとき）の入力欄の文字
-    costMemo: null, costMemoText: '', costMemoTextSaved: '',
-    // 答え合わせ（project_info.answer_check）。answerCheck＝DBから読んだ値（原価分析の「予想と実績」で使う）、
-    // answerDraftText＝「答え合わせの下書き（貼り付け）」の入力欄の文字、answerDraftTextSaved＝開いたとき（保存したとき）の入力欄の文字
-    answerCheck: null, answerDraftText: '', answerDraftTextSaved: '',
-    discharger: '', contractedDisposalSites: [], transferCost: '', leaseCost: '', materialsCost: '',
-    siteTsubo: '', siteUseType: '', workCondition: '',
-    outsourcingItems: [], sgaItems: [], manifestRows: [{disposal:'',transport:'',count:'1'}], manifestDischarger: '', miscItems: [],
-    manifestType: '', manifestIssuer: '', manifestRemarks: '', // マニ伝種類・交付担当者・マニフェストの備考欄
-    paymentDueDate: '', paymentTerms: '', invoiceRecipient: '',
-    subcontractAmount: '', subcontractor: '', subcontractTerms: '', subcontractInvoiceRecipient: '',
-    documentsChecklist: {work:false,paperManifest:false,eManifest:false,treatmentContract:false,estimateContract:false,signboard:false,preInvoice:false,postInvoice:false,safetyDocs:false}
-  };
+  const defaultProjectInfo = makeDefaultProjectInfo();
 
-  const normalizeProjectInfo = (overrides = {}, siteName = '') => {
-    const safeChecklist = { ...defaultProjectInfo.documentsChecklist, ...(overrides.documentsChecklist || {}) };
-    const safeManifestRows = Array.isArray(overrides.manifestRows) && overrides.manifestRows.length > 0
-      ? overrides.manifestRows
-      : (Array.isArray(overrides.manifest_entries) && overrides.manifest_entries.length > 0 ? overrides.manifest_entries : [{disposal:'',transport:'',count:'1'}]);
-    return {
-      ...defaultProjectInfo,
-      ...overrides,
-      projectName: overrides.projectName || siteName || defaultProjectInfo.projectName,
-      status: overrides.status || '着工前・進行中',
-      contractType: overrides.contractType || resolveContractTypeByClient(overrides.client || ''),
-      documentsChecklist: safeChecklist,
-      manifestRows: safeManifestRows,
-      miscItems: Array.isArray(overrides.miscItems) ? overrides.miscItems : [],
-      expenses: Array.isArray(overrides.expenses) ? overrides.expenses : [],
-      contractedDisposalSites: Array.isArray(overrides.contractedDisposalSites) ? overrides.contractedDisposalSites : [],
-      outsourcingItems: Array.isArray(overrides.outsourcingItems) ? overrides.outsourcingItems : [],
-      sgaItems: Array.isArray(overrides.sgaItems) ? overrides.sgaItems : [],
-      siteExpenseItems: Array.isArray(overrides.siteExpenseItems) ? overrides.siteExpenseItems : [],
-      siteTsubo: overrides.siteTsubo ?? '',
-      siteUseType: overrides.siteUseType ?? '',
-      workCondition: overrides.workCondition ?? '',
-    };
-  };
   const [projectInfo, setProjectInfo] = useState(defaultProjectInfo);
   const [reports, setReports] = useState([]);
   // ★ 追加 state
@@ -9683,13 +9928,6 @@ export default function LOGIOApp() {
     setSitesReady(true);
   };
 
-  const generateProjectNumber = async () => {
-    const currentYear = new Date().getFullYear();
-    const data = await sb('project_info').select('select=project_number');
-    const allNums = Array.isArray(data) ? data.map(d => d.project_number).filter(Boolean) : [];
-    const nums = allNums.filter(num => num && num.startsWith(currentYear + '-')).map(num => { const parts = num.split('-'); return parts.length === 2 ? parseInt(parts[1], 10) : 0; }).filter(num => !isNaN(num));
-    return `${currentYear}-${(Math.max(...nums, 0) + 1).toString().padStart(3, '0')}`;
-  };
 
   const handleLogin = (user) => {
     setCurrentUser(user);
@@ -9725,25 +9963,16 @@ export default function LOGIOApp() {
 
   const handleAddSite = async (siteName) => {
     try {
-      const normalizedName = String(siteName || '').trim();
-      if (!normalizedName) {
+      const created = await createSiteRecords(siteName);
+      if (!created.ok && created.reason === 'empty') {
         alert('現場名を入力してください');
         return false;
       }
-
-      const existingSites = await sb('sites').select();
-      const duplicate = Array.isArray(existingSites) && existingSites.some(s => {
-        const current = String(s?.name ?? '').trim().toLowerCase();
-        return current && current === normalizedName.toLowerCase();
-      });
-      if (duplicate) {
-        alert(`同じ現場名は登録できません: ${normalizedName}`);
+      if (!created.ok) {
+        alert(`同じ現場名は登録できません: ${created.name}`);
         return false;
       }
-
-      const projectNumber = await generateProjectNumber();
-      await sb('sites').insert({ name: normalizedName, project_number: projectNumber, status: '着工前・進行中' });
-      await sb('project_info').insert({ site_name: normalizedName, project_number: projectNumber, work_type: '', client: '', work_location: '', sales_person: '', site_manager: '', start_date: '', end_date: '', contract_amount: 0, additional_amount: 0, status: '着工前・進行中', discharger: '', transport_company: '', contracted_disposal_sites: [], transfer_cost: 0, lease_cost: 0, materials_cost: 0, expenses: [] });
+      const { name: normalizedName, projectNumber } = created;
       setSites(prev => [...prev, { name: normalizedName, projectNumber, status: '着工前・進行中' }]);
       setSelectedSite(normalizedName);
       setProjectInfo({ projectId: '', projectNumber, projectName: normalizedName, contractType: 'フェイス', workType: '', client: '', workLocation: '', salesPerson: '', siteManager: '', startDate: '', endDate: '', contractAmount: '', additionalAmount: '', billingAmount: '', invoiceMonth: '', status: '着工前・進行中', savedStatus: '着工前・進行中', discharger: '', transportCompany: '', contractedDisposalSites: [], transferCost: '', leaseCost: '', materialsCost: '', expenses: [], outsourcingItems: [], sgaItems: [], manifestRows: [{disposal:'',transport:'',count:'1'}], manifestDischarger: '', manifestType: '', manifestIssuer: '', manifestRemarks: '', miscItems: [], paymentDueDate: '', paymentTerms: '', invoiceRecipient: '', subcontractAmount: '', subcontractor: '', subcontractTerms: '', subcontractInvoiceRecipient: '', documentsChecklist: {work:false,paperManifest:false,eManifest:false,treatmentContract:false,estimateContract:false,signboard:false,preInvoice:false,postInvoice:false,safetyDocs:false} });
@@ -9799,76 +10028,7 @@ export default function LOGIOApp() {
     try {
       const data = await sb('project_info').select(`site_name=eq.${encodeURIComponent(siteName)}`);
       if (Array.isArray(data) && data.length > 0) {
-        const d = data[0];
-        const rawMiscItems = d.misc_items;
-        const miscItems = rawMiscItems !== undefined && rawMiscItems !== null
-          ? rawMiscItems
-          : [...(d.site_expense_items||[]), ...(d.sga_items||[])];
-        const normalizedStatus = (d.status === '着工前' || d.status === '進行中') ? '着工前・進行中' : (d.status || '着工前・進行中');
-        const estimateBase = (parseFloat(d.contract_amount) || 0) + (parseFloat(d.additional_amount) || 0);
-        // 完了でDBの請求金額が空なら、見積＋追加を請求金額として見せる（画面だけ。開いて保存しただけではDBに書かない）
-        const billingFilledFromEstimate = d.billing_amount == null && normalizedStatus === '完了' ? String(estimateBase) : '';
-        const contractType = d.contract_type || resolveContractTypeByClient(d.client || '');
-        const info = normalizeProjectInfo({
-          projectId: d.id || '',
-          projectNumber: d.project_number || '',
-          projectName: siteName,
-          workType: d.work_type || '',
-          client: d.client || '',
-          workLocation: d.work_location || '',
-          salesPerson: d.sales_person || '',
-          siteManager: d.site_manager || '',
-          startDate: d.start_date || '',
-          endDate: d.end_date || '',
-          contractType,
-          savedContractType: d.contract_type ?? null,
-          contractAmount: d.contract_amount || '',
-          additionalAmount: d.additional_amount || '',
-          billingAmount: d.billing_amount != null ? String(d.billing_amount) : billingFilledFromEstimate,
-          billingFilledFromEstimate,
-          invoiceMonth: normalizeInvoiceMonth(d.invoice_month),
-          savedInvoiceMonth: normalizeInvoiceMonth(d.invoice_month),
-          status: normalizedStatus,
-          savedStatus: normalizedStatus,
-          discharger: d.discharger || '',
-          transportCompany: d.transport_company || '',
-          contractedDisposalSites: Array.isArray(d.contracted_disposal_sites) ? d.contracted_disposal_sites : [],
-          transferCost: d.transfer_cost || '',
-          leaseCost: d.lease_cost || '',
-          materialsCost: d.materials_cost || '',
-          expenses: Array.isArray(d.expenses) ? d.expenses : [],
-          outsourcingItems: Array.isArray(d.outsourcing_items) ? d.outsourcing_items : [],
-          sgaItems: Array.isArray(d.sga_items) ? d.sga_items : [],
-          siteExpenseItems: Array.isArray(d.site_expense_items) ? d.site_expense_items : [],
-          miscItems,
-          manifestRows: Array.isArray(d.manifest_entries) && d.manifest_entries.length > 0 ? d.manifest_entries : [{disposal:'',transport:'',count:'1'}],
-          manifestDischarger: d.manifest_discharger || d.discharger || '',
-          manifestType: d.manifest_type || '',       // マニ伝種類（紙マニフェスト／電子マニフェスト）
-          manifestIssuer: d.manifest_issuer || '',   // 交付担当者
-          manifestRemarks: d.manifest_remarks || '', // マニフェストの備考欄
-          completionDate: d.completion_date || '',
-          siteAreaM2: d.site_area_m2 != null ? String(d.site_area_m2) : '',
-          siteTsubo: d.site_tsubo != null ? String(d.site_tsubo) : '',
-          siteUseType: d.site_use_type || '',
-          workCondition: d.work_condition || '',
-          paymentDueDate: d.payment_due_date || '',
-          paymentTerms: d.payment_terms || '',
-          invoiceRecipient: d.invoice_recipient || '',
-          subcontractAmount: d.subcontract_amount != null ? String(d.subcontract_amount) : '',
-          subcontractor: d.subcontractor || '',
-          subcontractTerms: d.subcontract_terms || '',
-          subcontractInvoiceRecipient: d.subcontract_invoice_recipient || '',
-          documentsChecklist: d.documents_checklist || {work:false,paperManifest:false,eManifest:false,treatmentContract:false,estimateContract:false,signboard:false,preInvoice:false,postInvoice:false,safetyDocs:false},
-          forecast: d.forecast ?? null, // 予想（原価分析の「予想と実績」で使う。欄が無いDBでは null＝予想なし）
-          forecastForm: forecastToForm(d.forecast),
-          forecastFormSaved: forecastToForm(d.forecast),
-          costMemo: d.cost_memo ?? null, // 原価メモ（欄が無いDBでは null＝原価メモなし）
-          costMemoText: costMemoToText(d.cost_memo),
-          costMemoTextSaved: costMemoToText(d.cost_memo),
-          answerCheck: d.answer_check ?? null, // 答え合わせ（割り振り・チェック・確認済み・下書き。欄が無いDBでは null）
-          answerDraftText: answerDraftToText(d.answer_check),
-          answerDraftTextSaved: answerDraftToText(d.answer_check),
-        }, siteName);
+        const info = projectInfoFromRow(data[0], siteName);
         setProjectInfo(info);
         return info;
       }
@@ -9880,7 +10040,7 @@ export default function LOGIOApp() {
   const loadReports = async (siteName) => {
     try {
       const data = await sb('reports').select(`site_name=eq.${encodeURIComponent(siteName)}&order=date.asc`);
-      if (Array.isArray(data)) setReports(data.map(r => ({ id: r.id, siteName: r.site_name, date: r.date, weather: r.weather, recorder: r.recorder, workDetails: r.work_details || {}, wasteItems: r.waste_items || [], scrapItems: r.scrap_items || [], createdAt: r.created_at, updatedBy: r.updated_by || '', updatedAt: r.updated_at || r.created_at || '', photoUrls: r.photo_urls || [], memo: r.memo || '' })));
+      if (Array.isArray(data)) setReports(data.map(reportFromRow));
       else setReports([]);
     } catch (error) { setReports([]); }
   };
@@ -9946,58 +10106,10 @@ export default function LOGIOApp() {
       }
     }
     try {
-      const contractTypeValue = projectInfo.contractType || resolveContractTypeByClient(projectInfo.client || '');
-      // 請負区分は、DBに値があるときか、発注者から決めた値と違う値を選んだときだけ送る
-      // （DBが null で選び直していなければ null のまま。読むときは null なら発注者から決めるので、見え方は同じ）
-      const writeContractType = projectInfo.savedContractType != null
-        || contractTypeValue !== resolveContractTypeByClient(cleanClientName(projectInfo.client));
-      // 送る欄はここに書いたものだけ（DBは送った欄だけを書き換える）。
+      const { value: contractTypeValue, write: writeContractType } = contractTypeToWrite(projectInfo);
+      // 送る欄は projectInfoToColumns に書いたものだけ（DBは送った欄だけを書き換える）。
       // forecast（予想）と cost_memo（原価メモ）は、その欄を変えたときだけ下で足す
-      const projectPayload = {
-        site_name: selectedSite,
-        project_number: projectInfo.projectNumber || '',
-        work_type: projectInfo.workType || '',
-        client: cleanClientName(projectInfo.client), // 半角カナを全角に、「株式会社」などを取り、前後の空白を取って保存
-        work_location: projectInfo.workLocation || '',
-        sales_person: projectInfo.salesPerson || '',
-        site_manager: projectInfo.siteManager || '',
-        start_date: projectInfo.startDate || '',
-        end_date: projectInfo.endDate || '',
-        contract_type: contractTypeValue,
-        contract_amount: parseFloat(projectInfo.contractAmount) || 0,
-        additional_amount: parseFloat(projectInfo.additionalAmount) || 0,
-        status: projectInfo.status || '着工前・進行中',
-        discharger: projectInfo.manifestDischarger || '',
-        transport_company: (projectInfo.manifestRows||[]).map(r=>r.transport).filter(Boolean).join(','),
-        contracted_disposal_sites: [...new Set((projectInfo.manifestRows||[]).map(r=>r.disposal).filter(Boolean))],
-        transfer_cost: parseFloat(projectInfo.transferCost) || 0,
-        lease_cost: parseFloat(projectInfo.leaseCost) || 0,
-        materials_cost: parseFloat(projectInfo.materialsCost) || 0,
-        expenses: projectInfo.expenses || [],
-        outsourcing_items: projectInfo.outsourcingItems || [],
-        sga_items: projectInfo.sgaItems || [],
-        site_expense_items: projectInfo.siteExpenseItems || [],
-        // 0件でも [] を保存する（送らないとDBの古い一覧が残り、全部消しても次に開くと戻ってくる）
-        misc_items: Array.isArray(projectInfo.miscItems) ? projectInfo.miscItems : [],
-        manifest_entries: projectInfo.manifestRows || [],
-        manifest_discharger: projectInfo.manifestDischarger || '',
-        manifest_type: projectInfo.manifestType || '',       // マニ伝種類（未選択は空の文字）
-        manifest_issuer: projectInfo.manifestIssuer || '',   // 交付担当者
-        manifest_remarks: projectInfo.manifestRemarks || '', // マニフェストの備考欄
-        site_area_m2: projectInfo.siteAreaM2 ? parseFloat(projectInfo.siteAreaM2) : null,
-        payment_due_date: projectInfo.paymentDueDate || '',
-        payment_terms: projectInfo.paymentTerms || '',
-        invoice_recipient: projectInfo.invoiceRecipient || '',
-        subcontract_amount: projectInfo.subcontractAmount ? parseFloat(projectInfo.subcontractAmount) : null,
-        subcontractor: projectInfo.subcontractor || '',
-        subcontract_terms: projectInfo.subcontractTerms || '',
-        subcontract_invoice_recipient: projectInfo.subcontractInvoiceRecipient || '',
-        documents_checklist: projectInfo.documentsChecklist || null,
-        site_tsubo: projectInfo.siteTsubo ? parseFloat(projectInfo.siteTsubo) : null,
-        site_use_type: projectInfo.siteUseType || null,
-        work_condition: projectInfo.workCondition || null,
-        updated_at: new Date().toISOString(),
-      };
+      const projectPayload = projectInfoToColumns(projectInfo, selectedSite, contractTypeValue);
       projectPayload.invoice_month = invoiceMonth || null; // 未入力は null（空の文字にしない）
       if (!writeContractType) delete projectPayload.contract_type;
       if (writeBilling) projectPayload.billing_amount = billingValue > 0 ? billingValue : null;
@@ -10045,8 +10157,7 @@ export default function LOGIOApp() {
   const handleSaveReport = async (reportData) => {
     if (!selectedSite) { alert('現場を選択してください'); return false; }
     const now = new Date().toISOString();
-    const updatedBy = reportData.recorder || currentUser?.userId || '';
-    const payload = { site_name: selectedSite, date: reportData.date, weather: reportData.weather || '', recorder: reportData.recorder || '', work_details: reportData.workDetails || {}, waste_items: reportData.wasteItems || [], scrap_items: reportData.scrapItems || [], updated_by: updatedBy, updated_at: now, photo_urls: reportData.photoUrls || [], memo: reportData.memo || '' };
+    const payload = buildReportInsertPayload(selectedSite, reportData, currentUser?.userId, now);
     let droppedColumns = [];
     try {
       // 写真・備考・更新者・更新日時の欄がDBになければ、外して保存し直す（外した項目は警告する）
@@ -10080,16 +10191,7 @@ export default function LOGIOApp() {
   // 戻り値: 更新できたら true。失敗したら理由を表示して false（編集画面に留まる）
   const handleUpdateReport = async (reportId, reportData) => {
     const now = new Date().toISOString();
-    const updatedBy = reportData.recorder || currentUser?.userId || '';
-    const wd = {
-      ...reportData.workDetails,
-      outsourcingLabor: (reportData.workDetails?.outsourcingLabor || []).map(o => ({
-        ...o,
-        count: parseFloat(o.count || o.workers || 0),
-      }))
-    };
-    // ★修正: photo_urls と memo も更新対象に含める（編集時に消失するバグの修正）
-    const payload = { date: reportData.date, weather: reportData.weather || '', recorder: reportData.recorder || '', work_details: wd, waste_items: reportData.wasteItems || [], scrap_items: reportData.scrapItems || [], photo_urls: reportData.photoUrls || [], memo: reportData.memo || '', updated_by: updatedBy, updated_at: now };
+    const payload = buildReportUpdatePayload(reportData, currentUser?.userId, now);
     let droppedColumns = [];
     try {
       ({ droppedColumns } = await saveDroppingMissingColumns(

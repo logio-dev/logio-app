@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "mode": "new",
+      "projectName": "（見本）新しい現場ビル",
+      "contractType": "入間緑化",
+      "workType": "内装解体",
+      "client": "スペース",
+      "invoiceRecipient": "",
+      "workLocation": "千葉県千葉市花見川区南花園2丁目2-15",
+      "salesPerson": "西",
+      "siteManager": "一村琢磨",
+      "startDate": "2026-11-22",
+      "endDate": "2026-11-22",
+      "contractAmount": 150000,
+      "additionalAmount": "",
+      "siteAreaM2": "",
+      "siteTsubo": "",
+      "siteUseType": "",
+      "workCondition": "",
+      "manifest": {
+        "discharger": "スペース",
+        "type": "紙マニフェスト",
+        "issuer": "福島拓也",
+        "remarks": "",
+        "rows": [
+          {
+            "disposal": "入間緑化",
+            "transport": "入間緑化",
+            "count": 1
+          }
+        ]
+      }
+    }
+  ]
+}

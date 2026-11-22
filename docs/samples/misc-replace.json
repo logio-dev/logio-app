@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "projectNumber": "2026-000",
+  "mode": "replace",
+  "items": [
+    {
+      "name": "パーキング代",
+      "days": 3,
+      "amount": 4500,
+      "kubun": "自社"
+    },
+    {
+      "name": "東リース（スポットクーラー、扇風機）",
+      "days": null,
+      "amount": 174640,
+      "kubun": "外注"
+    }
+  ]
+}

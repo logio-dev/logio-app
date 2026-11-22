@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "reports": [
+    {
+      "mode": "new",
+      "projectNumber": "2026-000",
+      "date": "2026-11-22",
+      "recorder": "西貴大",
+      "workContent": "間仕切解体　ボード搬出",
+      "inHouseWorkers": [
+        {
+          "dept": "工事1課",
+          "name": "五十嵐悠哉",
+          "shift": "日勤",
+          "start": "08:30",
+          "end": "17:00"
+        },
+        {
+          "dept": "環境課",
+          "name": "小峯朋宏",
+          "shift": "夜間環境課",
+          "start": "",
+          "end": ""
+        }
+      ],
+      "outsourcingLabor": [
+        {
+          "company": "ALTEQ",
+          "count": 2,
+          "shift": "日勤",
+          "start": "",
+          "end": ""
+        }
+      ],
+      "machinery": [
+        {
+          "type": "PC30",
+          "unitPrice": 30000
+        }
+      ],
+      "dailyExpenses": [
+        {
+          "name": "パーキング代",
+          "amount": 1300
+        }
+      ],
+      "wasteItems": [
+        {
+          "haisha": "自社運搬",
+          "disposalSite": "入間緑化",
+          "material": "廃プラ",
+          "quantity": 1,
+          "manifestNumber": "A-12345",
+          "workerName": "五十嵐悠哉",
+          "workerVType": "3td",
+          "workerVNumber": "8736"
+        },
+        {
+          "haisha": "自社運搬",
+          "disposalSite": "入間緑化",
+          "material": "ボード",
+          "quantity": 1.5,
+          "amount": 33000,
+          "manifestNumber": "A-12345",
+          "workerName": "五十嵐悠哉",
+          "workerVType": "3td",
+          "workerVNumber": "8736"
+        },
+        {
+          "haisha": "自社運搬",
+          "mode": "金属売上",
+          "disposalSite": "高橋金属",
+          "material": "鉄くず",
+          "quantity": 100,
+          "amount": 5000,
+          "volumeM3": 0.5,
+          "workerName": "五十嵐悠哉",
+          "workerVType": "3td",
+          "workerVNumber": "8736"
+        },
+        {
+          "haisha": "自社運搬",
+          "mode": "道具車",
+          "workerName": "一村琢磨",
+          "workerVType": "2td",
+          "workerVNumber": "201"
+        },
+        {
+          "haisha": "環境課配車",
+          "disposalSite": "石坂(積保)",
+          "material": "がれき",
+          "quantity": 2,
+          "driver": "小峯朋宏",
+          "vType": "4tc",
+          "vNumber": "2265",
+          "shift": "昼"
+        },
+        {
+          "haisha": "環境課配車",
+          "disposalSite": "石坂(積保)",
+          "material": "ボード",
+          "quantity": 1,
+          "driver": "小峯朋宏",
+          "vType": "4tc",
+          "vNumber": "2265"
+        },
+        {
+          "haisha": "ワイエム配車",
+          "disposalSite": "ワイエム",
+          "material": "廃石膏ボード(改修・解体系)",
+          "quantity": 6,
+          "manifestNumber": "97136697895",
+          "shift": "昼"
+        },
+        {
+          "haisha": "ワイエム配車",
+          "disposalSite": "ワイエム",
+          "material": "混合(管理型)",
+          "quantity": 2,
+          "manifestNumber": "97136697895"
+        },
+        {
+          "haisha": "ワイエム配車",
+          "disposalSite": "ワイエム",
+          "material": "ガラス",
+          "quantity": 1,
+          "manifestNumber": "97136697999",
+          "shift": "昼",
+          "haishiAmount": 40000
+        }
+      ],
+      "memo": ""
+    }
+  ]
+}

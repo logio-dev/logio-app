@@ -10270,20 +10270,59 @@ function DashBadge({ confirmed, closing }) {
     : <span data-badge="flash" style={{ display: 'inline-block', padding: '1px 8px', borderRadius: 99, fontSize: 12, fontWeight: 700, border: `1px solid ${DASH.sub}`, color: DASH.sub }}>速報</span>;
 }
 
-// 数字のカード（売上・粗利・粗利率・金属売上）
+// 1行の文字を、親の要素の幅に収まる大きさにする（2026-12）。
+// 収まるときは maxPx（数か、数を返す関数）のまま。はみ出すときだけ、幅に合わせて小さくする。折り返さない。
+// 親の幅が変わったとき（画面の幅を変えた・メニューを開いた）と、フォントを読み終えたときにも測り直す
+function DashFitText({ maxPx, deps = [], style, children, ...rest }) {
+  const ref = useRef(null);
+  const maxRef = useRef(maxPx);
+  maxRef.current = maxPx;
+  React.useLayoutEffect(() => {
+    const el = ref.current;
+    const box = el?.parentElement;
+    if (!el || !box) return undefined;
+    let lastWidth = -1, frame = 0;
+    const fit = () => {
+      const avail = box.clientWidth;
+      if (!el.isConnected || !avail) return;
+      lastWidth = avail;
+      const max = typeof maxRef.current === 'function' ? maxRef.current() : maxRef.current;
+      el.style.fontSize = `${max}px`;
+      const need = el.scrollWidth;
+      el.style.fontSize = need > avail ? `${Math.max(1, Math.floor(max * (avail / need) * 0.98 * 10) / 10)}px` : `${max}px`;
+    };
+    fit();
+    const ro = typeof ResizeObserver === 'function'
+      ? new ResizeObserver(() => { if (box.clientWidth !== lastWidth) { cancelAnimationFrame(frame); frame = requestAnimationFrame(fit); } })
+      : null;
+    ro?.observe(box);
+    document.fonts?.ready?.then(fit).catch(() => {});
+    return () => { ro?.disconnect(); cancelAnimationFrame(frame); };
+  }, deps); // eslint-disable-line react-hooks/exhaustive-deps
+  return <span ref={ref} {...rest} style={{ ...style, display: 'inline-block', whiteSpace: 'nowrap', flex: '0 0 auto' }}>{children}</span>;
+}
+
+// 数字のカード（売上・粗利・粗利率・金属売上／販管費・営業利益の画面の4枚）
+// 数字・年累計・前月比・前年比は、どれも1行のまま、カードの幅に収まる大きさにする（DashFitText。億の桁・マイナス・「未入力」でも）
 function DashKpiCard({ id, label, value, color, ytd, mom, yoy, confirmed, closing, isMobile }) {
+  // ふだんの大きさ（前と同じ。画面の幅で変わる）。カードに収まらないときだけ、これより小さくなる
+  const valueMax = () => { const vw = window.innerWidth || 1280; return isMobile ? Math.min(30, Math.max(18, vw * 0.054)) : Math.min(48, Math.max(24, vw * 0.0235)); };
+  const subMax = isMobile ? 12 : 15;
   return (
-    <div id={id} style={{ ...dashCard(isMobile), display: 'flex', flexDirection: 'column', gap: isMobile ? 4 : 6 }}>
+    <div id={id} style={{ ...dashCard(isMobile), display: 'flex', flexDirection: 'column', gap: isMobile ? 4 : 6, overflow: 'hidden' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-        <span style={{ fontSize: isMobile ? 14 : 18, fontWeight: 800, color: DASH.text }}>{label}</span>
-        <DashBadge confirmed={confirmed} closing={closing} />
+        <div style={{ flex: '1 1 auto', minWidth: 0, overflow: 'hidden' }}>
+          <DashFitText maxPx={isMobile ? 14 : 18} deps={[label, isMobile]} style={{ fontWeight: 800, color: DASH.text }}>{label}</DashFitText>
+        </div>
+        <span style={{ flex: '0 0 auto' }}><DashBadge confirmed={confirmed} closing={closing} /></span>
       </div>
-      {/* 11字以上（−¥1,234,567 や ¥12,345,678）は少し小さくして、カードからはみ出さないようにする */}
-      <div data-value style={{ fontSize: String(value).length > 10 ? (isMobile ? 'clamp(16px, 4.6vw, 26px)' : 'clamp(22px, 1.95vw, 42px)') : (isMobile ? 'clamp(18px, 5.4vw, 30px)' : 'clamp(24px, 2.35vw, 48px)'), fontWeight: 800, color, letterSpacing: '-0.01em', fontVariantNumeric: 'tabular-nums', lineHeight: 1.15, whiteSpace: 'nowrap' }}>{value}</div>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: isMobile ? '2px 10px' : '4px 16px', fontSize: isMobile ? 12 : 15, color: DASH.sub, fontVariantNumeric: 'tabular-nums' }}>
-        <span data-ytd>年累計 <b style={{ color: DASH.text }}>{ytd}</b></span>
-        <span data-mom>前月比 <b style={{ color: DASH.text }}>{mom}</b></span>
-        {yoy != null && <span data-yoy>前年比 <b style={{ color: DASH.text }}>{yoy}</b></span>}
+      <div style={{ minWidth: 0, overflow: 'hidden' }}>
+        <DashFitText data-value maxPx={valueMax} deps={[value, isMobile]} style={{ fontWeight: 800, color, letterSpacing: '-0.01em', fontVariantNumeric: 'tabular-nums', lineHeight: 1.15 }}>{value}</DashFitText>
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: isMobile ? '2px 10px' : '4px 16px', color: DASH.sub, fontVariantNumeric: 'tabular-nums', minWidth: 0, overflow: 'hidden' }}>
+        <DashFitText data-ytd maxPx={subMax} deps={[ytd, isMobile]}>年累計 <b style={{ color: DASH.text }}>{ytd}</b></DashFitText>
+        <DashFitText data-mom maxPx={subMax} deps={[mom, isMobile]}>前月比 <b style={{ color: DASH.text }}>{mom}</b></DashFitText>
+        {yoy != null && <DashFitText data-yoy maxPx={subMax} deps={[yoy, isMobile]}>前年比 <b style={{ color: DASH.text }}>{yoy}</b></DashFitText>}
       </div>
     </div>
   );
@@ -10350,7 +10389,7 @@ function DashBarLineChart({ id, ariaLabel, months, selected, bars, line, isMobil
   );
 }
 
-// 会議用の月次推移：売上（黄色）と粗利（オレンジ）の棒
+// 売上・粗利の画面（id meeting）の月次推移：売上（黄色）と粗利（オレンジ）の棒
 function DashTrendChart({ year, months, selected, isMobile }) {
   return (
     <DashBarLineChart id="dash-trend-chart" ariaLabel={`${year}年の月ごとの売上と粗利`} months={months} selected={selected} isMobile={isMobile}
@@ -10664,9 +10703,9 @@ function SgaEditPanel({ month, rows, closingMap, thisMonth, user, adminReady, on
   );
 }
 
-// ========== AdminPage（管理者ページ：会議用・販管費・営業利益・現場分析） ==========
+// ========== AdminPage（管理者ページ：売上・粗利・販管費・営業利益・現場分析） ==========
 const ADMIN_MENU = [
-  { id: 'meeting', label: '会議用', Icon: BarChart3 },
+  { id: 'meeting', label: '売上・粗利', Icon: BarChart3 }, // 2026-12 画面の名前を「会議用」から「売上・粗利」に（id は meeting のまま）
   { id: 'sga', label: '販管費・営業利益', Icon: TrendingUp },
   { id: 'analysis', label: '現場分析', Icon: Activity },
 ];
@@ -10911,7 +10950,7 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
     <div style={{ ...card, marginBottom: 16, borderColor: 'rgba(255,106,51,0.6)', color: DASH.orange, fontSize: 14 }}>{text}{extra}</div>
   );
 
-  // ---------- 会議用 ----------
+  // ---------- 売上・粗利（id meeting） ----------
   const yearRowsForCopy = () => [
     ['月', '状態', '件数', '売上', '原価', '粗利', '粗利率', '金属売上'],
     ...yearMonths.map(m => [`${Number(m.key.slice(5))}月`, m.confirmed ? '確定' : '速報', m.count, Math.round(m.revenue), Math.round(m.cost), Math.round(m.grossProfit), m.revenue > 0 ? (m.grossProfit / m.revenue * 100).toFixed(1) + '%' : '', Math.round(m.metal)]),

@@ -85,6 +85,128 @@ function sb(table) {
   };
 }
 
+// ========== 管理者ログイン（Supabase Auth。2026-12 ステップ2） ==========
+// 管理者ページだけが使う、職長側とは別の接続。
+// ・ログインは Supabase に登録したユーザー（メールとパスワード）。管理者の印（app_metadata の role = 'admin'）が付いたユーザーだけ入れる
+// ・ログインの記録は、職長側とは別の場所（localStorage の wac_admin_session）に置く。ブラウザを閉じても残る
+// ・この接続のトークンを使うのは adminRest だけ。上の sb()（案件・日報など）は、管理者ログイン中でもアプリの鍵（anon）のまま
+// ・販管費（sga_expenses）と月の確定（monthly_closings）は、DBの決まり（RLS）で管理者の印が付いたユーザーしか読み書きできない
+const SB_URL = 'https://ruomhthswdxylopkhmnh.supabase.co';
+const SB_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1b21odGhzd2R4eWxvcGtobW5oIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE5MzQ1NjMsImV4cCI6MjA4NzUxMDU2M30.kH60ggCa7t_M7iJQbTpgJOgUUEl_rMQZM5e6Mob6hEE';
+const ADMIN_SESSION_KEY = 'wac_admin_session';
+// ログインが切れた・印が無いなど、ログインし直しが要るときのエラー
+class AdminAuthError extends Error {}
+// トークンの中身（署名の確かめはDB側で行う。ここでは印とメールを読むだけ）
+function decodeJwtPayload(token) {
+  try {
+    const part = String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const bin = atob(part.padEnd(Math.ceil(part.length / 4) * 4, '='));
+    return JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0))));
+  } catch { return null; }
+}
+const adminAuth = (() => {
+  let refreshing = null;
+  const read = () => {
+    try { const s = JSON.parse(localStorage.getItem(ADMIN_SESSION_KEY)); return s && s.access_token && s.refresh_token ? s : null; } catch { return null; }
+  };
+  const write = (s) => { try { if (s) localStorage.setItem(ADMIN_SESSION_KEY, JSON.stringify(s)); else localStorage.removeItem(ADMIN_SESSION_KEY); } catch {} };
+  const fromResponse = (j) => {
+    const claims = decodeJwtPayload(j?.access_token) || {};
+    return {
+      access_token: j.access_token, refresh_token: j.refresh_token,
+      expires_at: Number(j.expires_at) || Number(claims.exp) || Math.floor(Date.now() / 1000) + (Number(j.expires_in) || 3600),
+      email: j.user?.email || claims.email || '',
+      role: claims.app_metadata?.role || '',
+    };
+  };
+  const authPost = async (path, body, token) => {
+    let res;
+    try {
+      res = await fetch(`${SB_URL}/auth/v1/${path}`, {
+        method: 'POST',
+        headers: { apikey: SB_ANON_KEY, 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body || {}),
+      });
+    } catch { throw new Error('通信できませんでした。インターネットにつながっているか確かめてください'); }
+    const text = await res.text();
+    let json = null; try { json = text ? JSON.parse(text) : null; } catch {}
+    return { ok: res.ok, status: res.status, json };
+  };
+  return {
+    // 今のログイン（管理者の印が付いているときだけ。無ければ null）
+    current() { const s = read(); return s && s.role === 'admin' ? s : null; },
+    async signIn(email, password) {
+      const r = await authPost('token?grant_type=password', { email: String(email || '').trim(), password: String(password || '') });
+      if (!r.ok) {
+        const code = String(r.json?.error_code || r.json?.code || r.json?.error || '');
+        const msg = String(r.json?.msg || r.json?.error_description || r.json?.message || '');
+        if (/email_not_confirmed/i.test(code) || /not confirmed/i.test(msg)) throw new Error('このユーザーはメールの確認が済んでいません。Supabase の「Add user」で「Auto Confirm User」に印を付けて作り直してください');
+        if (r.status === 429) throw new Error('ログインを続けて試しすぎました。少し待ってから、もう一度ためしてください');
+        if (r.status === 400 || /invalid/i.test(code + msg)) throw new Error('メールアドレスかパスワードが違います');
+        throw new Error(`ログインできませんでした（${r.status}）`);
+      }
+      const s = fromResponse(r.json);
+      if (s.role !== 'admin') {
+        await authPost('logout?scope=local', {}, s.access_token).catch(() => {});
+        write(null);
+        throw new Error('このユーザーには管理者の印が付いていません。印を付けるSQLを流したあと、もう一度ログインしてください');
+      }
+      write(s);
+      return s;
+    },
+    // 使えるトークン。期限が近ければ作り直す。作り直せない（ログインが切れた）ときは null
+    async token() {
+      const s = read();
+      if (!s || s.role !== 'admin') return null;
+      if (Number(s.expires_at) - 60 > Date.now() / 1000) return s.access_token;
+      if (!refreshing) {
+        refreshing = (async () => {
+          const latest = read() || s; // ほかのタブが先に作り直していれば、それを使う
+          if (Number(latest.expires_at) - 60 > Date.now() / 1000) return latest.access_token;
+          const r = await authPost('token?grant_type=refresh_token', { refresh_token: latest.refresh_token });
+          if (!r.ok) { if (r.status >= 400 && r.status < 500) write(null); return null; }
+          const n = fromResponse(r.json);
+          if (n.role !== 'admin') { write(null); return null; }
+          write(n);
+          return n.access_token;
+        })().finally(() => { refreshing = null; });
+      }
+      return refreshing;
+    },
+    async signOut() {
+      const s = read();
+      write(null);
+      if (s) await authPost('logout?scope=local', {}, s.access_token).catch(() => {});
+    },
+  };
+})();
+// 管理者の接続で表を読み書きする（販管費・月の確定だけに使う）。失敗したら Error を投げる
+async function adminRest(table, { method = 'GET', query = '', body, prefer } = {}) {
+  const token = await adminAuth.token();
+  if (!token) throw new AdminAuthError('管理者のログインが切れました。ログインし直してください');
+  let res;
+  try {
+    res = await fetch(`${SB_URL}/rest/v1/${table}${query ? `?${query}` : ''}`, {
+      method,
+      headers: { apikey: SB_ANON_KEY, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(prefer ? { Prefer: prefer } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch { throw new Error('通信できませんでした。インターネットにつながっているか確かめてください'); }
+  if (res.status === 401) throw new AdminAuthError('管理者のログインが切れました。ログインし直してください');
+  return parseResponseOrThrow(res, `${table} ${method}`);
+}
+// 管理者の接続で表をすべて読む（1回で返ってくる件数に上限があるので、空になるまで続けて読む）
+async function loadAllAdminRows(table, columns, order) {
+  const all = [];
+  for (let offset = 0; ; ) {
+    const page = await adminRest(table, { query: `select=${columns}&order=${order}&limit=1000&offset=${offset}` });
+    if (!Array.isArray(page)) throw new Error(`${table} を読み込めませんでした`);
+    if (page.length === 0) return all;
+    all.push(...page);
+    offset += page.length;
+  }
+}
+
 if (typeof window !== 'undefined') {
   window.storage = {
     async get(key) {
@@ -755,7 +877,9 @@ function Sidebar({ currentPage, onNavigate, sidebarOpen, setSidebarOpen, onLogou
 }
 
 // ========== ブラウザに残ったログイン ==========
-// 2026-11-14 アプリを開いたとき、前回のログインが会社用の2つか管理者のIDのときだけ、そのまま使う。
+// 2026-11-14 アプリを開いたとき、前回のログインが会社用の2つのときだけ、そのまま使う。
+// 2026-12 管理者は、管理者ログイン（Supabase Auth）の記録が残っていて、管理者の印が付いているときだけそのまま使う
+// （前の管理者IDの記録だけが残っているブラウザは、ログイン画面になる）。
 // それ以外のID（外した協力会社用など）や、古い形で判断できないときは null を返し、ログイン画面を出す。
 // ブラウザに残ったデータは消さない（ログインし直すと上書きされる）。
 // ※ ログインできるIDを変えるときは、下の LoginPage の handleLogin と一緒にここも直す。
@@ -764,7 +888,10 @@ function restoreSavedLogin() {
     const saved = JSON.parse(localStorage.getItem('wac_user'));
     const userId = saved && typeof saved === 'object' ? saved.userId : null;
     if (userId === 'face1991' || userId === 'ryokuka2005') return { type: 'company', userId };
-    if (userId === 'admin2026') return { type: 'admin', userId };
+    if (saved && saved.type === 'admin') {
+      const session = adminAuth.current();
+      if (session) return { type: 'admin', userId: session.email };
+    }
   } catch {}
   return null;
 }
@@ -777,15 +904,24 @@ function LoginPage({ onLogin }) {
   const [mascot, setMascot] = useState('kun'); // 'kun' or 'chan'
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
+  const isAdminMode = mascot === 'chan';
   const handleLogin = async () => {
     setError('');
     setIsLoggingIn(true);
     await new Promise(r => setTimeout(r, 300)); // アニメーション用ちょっと待つ
+    // 管理者：Supabase に登録した管理者ユーザー（メールとパスワード）。管理者の印が付いたユーザーだけ入れる
+    if (isAdminMode) {
+      try {
+        const session = await adminAuth.signIn(userId, password);
+        onLogin({ type: 'admin', userId: session.email });
+      } catch (e) {
+        setIsLoggingIn(false);
+        setError(e?.message || String(e));
+      }
+      return;
+    }
     if ((userId === 'face1991' && password === 'face1991') || (userId === 'ryokuka2005' && password === 'ryokuka2005')) {
       onLogin({ type: 'company', userId }); return;
-    }
-    if (userId === 'admin2026' && password === 'admin2026') {
-      onLogin({ type: 'admin', userId }); return;
     }
     setIsLoggingIn(false);
     setError('IDまたはパスワードが正しくありません');
@@ -827,10 +963,11 @@ function LoginPage({ onLogin }) {
             <span style={{fontSize:10,color:mascot==='chan'?'#EC4899':'#9CA3AF',fontWeight:mascot==='chan'?700:400}}>管理者</span>
           </div>
           <div style={{borderRadius:20, padding:24, background:'#fff', boxShadow:'0 8px 32px rgba(0,0,0,0.08)', border:'1px solid rgba(0,0,0,0.06)'}}>
-            {[['ID', 'text', userId, setUserId], ['パスワード', 'password', password, setPassword]].map(([lbl, tp, val, setter]) => (
+            {isAdminMode && <div style={{fontSize:11, lineHeight:1.6, color:'#6B7280', marginBottom:12}}>管理者は、Supabase に登録したメールアドレスとパスワードで入ります。</div>}
+            {[[isAdminMode ? 'メールアドレス' : 'ID', isAdminMode ? 'email' : 'text', userId, setUserId, isAdminMode ? 'username' : 'off', 'login-id'], ['パスワード', 'password', password, setPassword, isAdminMode ? 'current-password' : 'off', 'login-password']].map(([lbl, tp, val, setter, ac, id]) => (
               <div key={lbl} style={{marginBottom:16}}>
-                <label style={{display:'block', fontSize:12, fontWeight:600, color:'#374151', marginBottom:6}}>{lbl}</label>
-                <input type={tp} value={val} onChange={(e) => setter(e.target.value)}
+                <label htmlFor={id} style={{display:'block', fontSize:12, fontWeight:600, color:'#374151', marginBottom:6}}>{lbl}</label>
+                <input id={id} type={tp} autoComplete={ac} value={val} onChange={(e) => setter(e.target.value)}
                   onKeyDown={tp === 'password' ? (e) => e.key === 'Enter' && handleLogin() : undefined}
                   placeholder={`${lbl}を入力`}
                   style={{width:'100%', padding:'12px 14px', background:'#F9FAFB', border:'1px solid #E5E7EB', color:'#1C1917', borderRadius:10, fontSize:16, outline:'none', fontFamily:'inherit', boxSizing:'border-box', transition:'border-color .15s'}}
@@ -843,7 +980,7 @@ function LoginPage({ onLogin }) {
                 {error}
               </div>
             )}
-            <button onClick={handleLogin} disabled={isLoggingIn}
+            <button id="login-submit" onClick={handleLogin} disabled={isLoggingIn}
               style={{width:'100%', padding:'13px', borderRadius:10, fontWeight:700, fontSize:14, background: mascot === 'kun' ? (isLoggingIn ? '#A5B4FC' : '#6366F1') : (isLoggingIn ? '#F9A8D4' : '#EC4899'), color:'#fff', border:'none', cursor: isLoggingIn ? 'not-allowed' : 'pointer', fontFamily:'inherit', transition:'all .2s', boxShadow:'0 4px 12px rgba(0,0,0,0.15)'}}>
               {isLoggingIn ? '...' : (mascot === 'chan' ? '管理者ログイン' : 'ログイン')}
             </button>
@@ -1725,6 +1862,12 @@ const billingRowAmount = (r) => { const n = billingAmountNumber(r?.amount); retu
 const billingRowsFromDb = (value) => (Array.isArray(value) ? value : [])
   .filter(r => r && typeof r === 'object' && !Array.isArray(r))
   .map(r => ({ month: normalizeInvoiceMonth(r.month), kind: String(r.kind ?? ''), amount: r.amount == null || r.amount === '' ? '' : String(r.amount), memo: String(r.memo ?? '') }));
+// project_info の行の請求の記録。DBが空（null・欄なし）なら、古い欄に金額と請求月の両方があるときだけ「一括」1行として読む（移す前の現場）
+const billingRowsOfProjectRow = (d) => {
+  if (Array.isArray(d?.billing_records)) return billingRowsFromDb(d.billing_records);
+  const legacyMonth = normalizeInvoiceMonth(d?.invoice_month);
+  return d?.billing_amount != null && legacyMonth ? [{ month: legacyMonth, kind: '一括', amount: String(d.billing_amount), memo: '旧欄から移行' }] : [];
+};
 // 画面の行 → DBに入れる形（金額は数）
 const billingRowsToDb = (rows) => (rows || []).map(r => ({ month: normalizeInvoiceMonth(r.month), kind: r.kind, amount: billingAmountNumber(r.amount), memo: String(r.memo ?? '').trim() }));
 // 開いたとき（保存したとき）と変わったかを比べるための文字
@@ -2539,7 +2682,7 @@ const readAnswerCheck = (raw) => {
   return isPlainObject(v) ? v : {};
 };
 // ログインID → 画面に出す呼び名（チャットと同じ）。DB にはログインIDのまま入れる
-const LOGIN_DISPLAY_NAMES = { face1991: '会社代表', ryokuka2005: '緑化担当', admin2026: '管理者' };
+const LOGIN_DISPLAY_NAMES = { face1991: '会社代表', ryokuka2005: '緑化担当' };
 const loginDisplayName = (id) => LOGIN_DISPLAY_NAMES[id] || id || '−';
 // 今の日時（日本時間。例 2026-11-17T15:30:00+09:00）
 const jstIsoNow = (now = Date.now()) => new Date(now + 9 * 3600e3).toISOString().slice(0, 19) + '+09:00';
@@ -9651,16 +9794,35 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
   );
 }
 
-// ========== 管理画面「売上」タブ ==========
-// 請求月（invoice_month）ごとに、工事売上・原価・粗利・金属売上を集計する。
-// ・1現場の金額は calcSiteMoney（日報PDFと同じ数え方）で出す。ここで別の計算はしない
-// ・請求月が入っている現場は、ステータスに関係なく集計に入れる。請求月が空の現場は入れない
-// ・請求金額がまだ無い現場は、見積＋追加で「仮」として数える
-// ・DBは読むだけ
-const SALES_UNSET = '（未入力）';
-const salesLabel = (v) => (String(v ?? '').trim() === '' ? SALES_UNSET : String(v));
-const salesYen = (n) => `¥${formatCurrency(Math.round(n))}`;
-const salesRate = (profit, revenue) => (revenue > 0 ? `${(profit / revenue * 100).toFixed(1)}%` : '—');
+// ========== 売上の集計（管理者ページ。2026-12 ステップ2） ==========
+// 指示書「出来高対応の請求の記録と、管理者用の売上ダッシュボード」の「集計のルール」。DBは読むだけ。
+// ・対象：Wac に入っている全案件（東京営業所）。金額は税抜
+// ・売上：請求の記録の金額を、請求月ごとに足す（完了していなくても入れる）
+// ・原価と金属売上：請求月にまとめる
+//   一括の現場 → 全部その請求月
+//   出来高・残金の現場 → 日報は作業日の月、現場経費は計上月で見て、その月以後でいちばん早い請求月に入れる。
+//     最後の請求（残金）より後の分、計上月の無い現場経費、案件の経費は残金に入れる。残金がまだ無ければ「仕掛かり」
+//   請求の記録が無い現場 → 全部「仕掛かり」。ただし完了の現場は仕掛かりにも入れず、別の一覧に出す
+// ・1現場の原価と金属売上は calcSiteMoney と同じ数え方（日報PDF・予想と実績と同じ）。月に分けるだけ
+// ・粗利＝売上−原価。金属売上は粗利に入れない
+const SALES_NONE = '未入力';
+const salesName = (v) => (String(v ?? '').trim() === '' ? SALES_NONE : String(v).trim());
+const salesYen = (n) => `${n < 0 ? '−' : ''}¥${formatCurrency(Math.round(Math.abs(n)))}`;
+const salesRateValue = (profit, revenue) => (revenue > 0 ? profit / revenue * 100 : null);
+const salesPctText = (v) => (v == null || !Number.isFinite(v) ? '—' : `${v < 0 ? '−' : ''}${Math.abs(v).toFixed(1)}%`);
+const shiftMonth = (ym, k) => {
+  const [y, m] = String(ym).split('-').map(Number);
+  const d = new Date(y, m - 1 + k, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+const dateTextOf = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+// 最後の日報から2か月以上たったか（今日の2か月前の日か、それより前）
+const SALES_STALE_MONTHS = 2;
+const isStaleReportDate = (date, today = new Date()) => {
+  if (!/^\d{4}-\d{2}-\d{2}/.test(String(date || ''))) return false;
+  const limit = new Date(today.getFullYear(), today.getMonth() - SALES_STALE_MONTHS, today.getDate());
+  return String(date).slice(0, 10) <= dateTextOf(limit);
+};
 
 // 表をすべて読む（1回で返ってくる件数に上限があるので、空になるまで続けて読む）
 async function loadAllRowsForSales(table, columns, order) {
@@ -9674,8 +9836,7 @@ async function loadAllRowsForSales(table, columns, order) {
   }
 }
 
-// project_info の1行を、calcSiteMoney が読む形にする（お金の欄は loadProjectInfo と同じ読み方）。
-// 請求金額は DB の値そのまま（完了でも見積＋追加で埋めない。請求金額が無ければ「仮」になる）
+// project_info の1行を、calcSiteMoney が読む形にする（お金の欄は loadProjectInfo と同じ読み方）
 function salesProjectInfoFromRow(d) {
   const list = (v) => (Array.isArray(v) ? v : []);
   const rawMisc = d.misc_items !== undefined && d.misc_items !== null ? d.misc_items : [...list(d.site_expense_items), ...list(d.sga_items)];
@@ -9694,52 +9855,223 @@ function salesProjectInfoFromRow(d) {
   };
 }
 
-// 現場の配列の合計（件数・工事売上・原価・粗利・金属売上・うち仮）
-function sumSalesSites(list) {
-  return list.reduce((t, s) => ({
-    count: t.count + 1,
-    revenue: t.revenue + s.revenue,
-    cost: t.cost + s.cost,
-    grossProfit: t.grossProfit + s.grossProfit,
-    metalRevenue: t.metalRevenue + s.metalRevenue,
-    provisionalCount: t.provisionalCount + (s.isProvisional ? 1 : 0),
-    provisionalRevenue: t.provisionalRevenue + (s.isProvisional ? s.revenue : 0),
-  }), { count: 0, revenue: 0, cost: 0, grossProfit: 0, metalRevenue: 0, provisionalCount: 0, provisionalRevenue: 0 });
+// 1現場の原価・金属売上を、月の付いたかけらに分ける（合計は calcSiteMoney と同じ）
+//   日報：作業日の月／現場経費：計上月（無ければ空）／回送費・リース費・資材費・案件の経費：月なし
+function salesCostPieces(d, reports) {
+  const pi = salesProjectInfoFromRow(d);
+  const pieces = (reports || []).map(r => {
+    const m = calcReportDayMoney(r);
+    return { month: String(r.date || '').slice(0, 7), cost: m.cost, metal: m.metal };
+  });
+  (pi.miscItems || []).forEach(item => pieces.push({ month: isMonthText(item?.month) ? String(item.month).trim() : '', cost: toYen(item?.amount), metal: 0 }));
+  const other = toYen(pi.transferCost) + toYen(pi.leaseCost) + toYen(pi.materialsCost) + sumYen(pi.expenses);
+  if (other !== 0) pieces.push({ month: '', cost: other, metal: 0 });
+  return pieces;
 }
 
-// 月別の棒グラフ（工事売上と粗利）。ライブラリは使わず SVG で描く
-function SalesBarChart({ months, isMobile }) {
-  const W = isMobile ? 380 : 760, H = isMobile ? 200 : 230;
-  const padL = isMobile ? 40 : 52, padR = 6, padT = 12, padB = 24;
-  const vals = months.flatMap(m => [m.revenue, m.grossProfit]);
-  const max = Math.max(0, ...vals), min = Math.min(0, ...vals);
-  const span = (max - min) || 1;
-  const y = (v) => padT + (max - v) / span * (H - padT - padB);
-  const groupW = (W - padL - padR) / months.length;
-  const barW = groupW * 0.34;
-  const man = (v) => `${Math.round(v / 10000).toLocaleString()}万`;
-  const fs = isMobile ? 9 : 11;
-  const ticks = [max, 0, ...(min < 0 ? [min] : [])].filter((v, i, a) => a.indexOf(v) === i);
+// 請求の記録（数にしたもの）と原価のかけらから、請求月ごとの売上・原価・金属売上と、まだ割り当てていない分（仕掛かり）を出す
+function allocateSiteMoney(rows, pieces) {
+  const byMonth = new Map();
+  const slot = (m) => { if (!byMonth.has(m)) byMonth.set(m, { revenue: 0, cost: 0, metal: 0, kinds: [] }); return byMonth.get(m); };
+  rows.forEach(r => { const s = slot(r.month); s.revenue += r.amount; if (!s.kinds.includes(r.kind)) s.kinds.push(r.kind); });
+  const unassigned = { cost: 0, metal: 0 };
+  const lump = rows.find(r => r.kind === '一括');
+  const months = [...new Set(rows.map(r => r.month))].sort();
+  const finalMonth = rows.filter(r => r.kind === '残金').map(r => r.month).sort().pop() || null;
+  const targetOf = (m) => {
+    if (rows.length === 0) return null;
+    if (lump) return lump.month;
+    if (isMonthText(m)) { const t = months.find(b => m <= b); if (t) return t; }
+    return finalMonth;
+  };
+  pieces.forEach(p => {
+    const t = targetOf(p.month);
+    if (t) { const s = slot(t); s.cost += p.cost; s.metal += p.metal; }
+    else { unassigned.cost += p.cost; unassigned.metal += p.metal; }
+  });
+  return { byMonth, unassigned };
+}
+
+// 全案件の集計のもと。entries＝案件×請求月の行、wip＝仕掛かり（今日時点）、doneWithoutBilling＝完了なのに請求の記録が無い現場
+function buildSalesBook({ projects, reports, aliases, today = new Date() }) {
+  const reportsBySite = new Map();
+  (reports || []).forEach(r => {
+    if (!reportsBySite.has(r.site_name)) reportsBySite.set(r.site_name, []);
+    reportsBySite.get(r.site_name).push({ date: r.date || '', workDetails: r.work_details || {}, wasteItems: r.waste_items || [], scrapItems: r.scrap_items || [] });
+  });
+  const aliasMap = new Map((aliases || []).filter(a => a && String(a.client ?? '').trim() && String(a.display_name ?? '').trim()).map(a => [String(a.client).trim(), String(a.display_name).trim()]));
+  const clientDisplay = (c) => { const k = String(c ?? '').trim(); return k ? (aliasMap.get(k) || k) : SALES_NONE; };
+  const entries = [], wip = [], doneWithoutBilling = [];
+  (projects || []).filter(d => d && d.site_name).forEach(d => {
+    const reps = reportsBySite.get(d.site_name) || [];
+    const lastReportDate = reps.map(r => String(r.date || '')).filter(Boolean).sort().pop() || '';
+    const rows = billingRowsOfProjectRow(d)
+      .map(r => ({ month: normalizeInvoiceMonth(r.month), kind: r.kind, amount: billingAmountNumber(r.amount) }))
+      .filter(r => isMonthText(r.month) && Number.isFinite(r.amount));
+    const pieces = salesCostPieces(d, reps);
+    const { byMonth, unassigned } = allocateSiteMoney(rows, pieces);
+    const base = {
+      projectNumber: d.project_number || '', siteName: d.site_name,
+      client: clientDisplay(d.client), salesPerson: salesName(d.sales_person),
+      status: d.status === '完了' ? '完了' : '着工前・進行中', lastReportDate,
+    };
+    byMonth.forEach((v, month) => entries.push({ ...base, month, revenue: v.revenue, cost: v.cost, grossProfit: v.revenue - v.cost, metal: v.metal, kinds: v.kinds }));
+    if (rows.length === 0 && base.status === '完了') {
+      doneWithoutBilling.push({ ...base, cost: unassigned.cost, metal: unassigned.metal });
+      return;
+    }
+    if (unassigned.cost !== 0 || unassigned.metal !== 0 || (rows.length === 0 && reps.length > 0)) {
+      wip.push({ ...base, cost: unassigned.cost, metal: unassigned.metal, kind: rows.length === 0 ? '請求の記録なし' : '出来高の途中', stale: isStaleReportDate(lastReportDate, today) });
+    }
+  });
+  wip.sort((a, b) => b.cost - a.cost || a.siteName.localeCompare(b.siteName, 'ja'));
+  doneWithoutBilling.sort((a, b) => String(a.projectNumber).localeCompare(String(b.projectNumber)) || a.siteName.localeCompare(b.siteName, 'ja'));
+  return { entries, wip, doneWithoutBilling, asOf: dateTextOf(today) };
+}
+
+const sumSalesRows = (list) => list.reduce((t, s) => ({
+  count: t.count + 1, revenue: t.revenue + s.revenue, cost: t.cost + s.cost,
+  grossProfit: t.grossProfit + s.grossProfit, metal: t.metal + s.metal,
+}), { count: 0, revenue: 0, cost: 0, grossProfit: 0, metal: 0 });
+// 名前ごと（顧客・営業担当）にまとめる。売上の多い順
+const groupSalesRows = (list, key) => {
+  const map = new Map();
+  list.forEach(s => { const k = s[key]; if (!map.has(k)) map.set(k, []); map.get(k).push(s); });
+  return [...map.entries()].map(([name, l]) => ({ name, ...sumSalesRows(l) })).sort((a, b) => b.revenue - a.revenue || a.name.localeCompare(b.name, 'ja'));
+};
+// 1か月ぶん（今の計算）。確定のときは、この形をそのまま保存する
+function summarizeSalesMonth(entries, month) {
+  const list = entries.filter(e => e.month === month)
+    .sort((a, b) => b.revenue - a.revenue || String(a.projectNumber).localeCompare(String(b.projectNumber)));
+  const projects = list.map(e => ({ projectNumber: e.projectNumber, siteName: e.siteName, client: e.client, salesPerson: e.salesPerson, kinds: e.kinds, revenue: e.revenue, cost: e.cost, grossProfit: e.grossProfit, metal: e.metal }));
+  return { month, totals: sumSalesRows(projects), projects, clients: groupSalesRows(projects, 'client'), persons: groupSalesRows(projects, 'salesPerson') };
+}
+// 確定したときの数字と今の数字の、現場ごとの差
+function diffClosingProjects(saved, live) {
+  const keyOf = p => p.projectNumber || p.siteName;
+  const a = new Map((saved || []).map(p => [keyOf(p), p]));
+  const b = new Map((live || []).map(p => [keyOf(p), p]));
+  const out = [];
+  new Set([...a.keys(), ...b.keys()]).forEach(k => {
+    const x = a.get(k) || { revenue: 0, cost: 0, grossProfit: 0, metal: 0 };
+    const y = b.get(k) || { revenue: 0, cost: 0, grossProfit: 0, metal: 0 };
+    const d = { revenue: y.revenue - x.revenue, cost: y.cost - x.cost, grossProfit: y.grossProfit - x.grossProfit, metal: y.metal - x.metal };
+    if (Object.values(d).some(v => Math.abs(v) >= 1)) out.push({ key: k, projectNumber: (b.get(k) || a.get(k)).projectNumber, siteName: (b.get(k) || a.get(k)).siteName, ...d });
+  });
+  return out.sort((p, q) => Math.abs(q.grossProfit) - Math.abs(p.grossProfit));
+}
+// 販管費（sga_expenses）の1か月ぶん。行が無ければ entered: false（「未入力」。0円とは分ける）
+const SGA_KUBUN = ['人件費', '販売費', '一般管理費'];
+function summarizeSgaMonth(rows) {
+  const list = (rows || []).map(r => ({ kubun: r.kubun, item: r.item, amount: Number(r.amount) || 0, sortOrder: r.sort_order ?? null }));
+  const byKubun = Object.fromEntries(SGA_KUBUN.map(k => [k, list.filter(r => r.kubun === k).reduce((s, r) => s + r.amount, 0)]));
+  return { entered: list.length > 0, total: list.reduce((s, r) => s + r.amount, 0), byKubun, items: list };
+}
+// 表をコピーして Excel に貼れる形（タブ区切り）にする
+const toTsv = (rows) => rows.map(r => r.map(v => String(v ?? '').replace(/[\t\r\n]+/g, ' ')).join('\t')).join('\n');
+async function copyTextToClipboard(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch { return false; }
+}
+
+// ========== 管理者ページの見た目 ==========
+// 濃い紺の背景。色は黄色（フェイスの黄色・起動画面と同じ）・オレンジ（黄色と見分けるため赤寄り）・青（紺の上でも見える明るい青）の3つ
+const DASH = {
+  bg: '#0A1628', side: '#0C1A2F', card: '#11223B', inner: '#0D1C33', line: 'rgba(148,178,220,0.14)',
+  text: '#F1F5FB', sub: '#A3B4CC', dim: '#6E84A4',
+  yellow: '#F8B500', orange: '#FF6A33', blue: '#3D9BFF',
+};
+const dashCard = (isMobile) => ({ background: DASH.card, border: `1px solid ${DASH.line}`, borderRadius: 14, padding: isMobile ? '14px 14px' : '20px 22px', minWidth: 0 });
+const dashTh = { padding: '8px 10px', fontSize: 12, color: DASH.sub, fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap', borderBottom: `1px solid ${DASH.line}` };
+const dashTd = { padding: '8px 10px', fontSize: 13, textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', borderBottom: '1px solid rgba(148,178,220,0.08)' };
+const dashLeft = { textAlign: 'left' };
+const dashButton = (on = true) => ({ padding: '8px 14px', borderRadius: 9, border: `1px solid ${on ? 'rgba(248,181,0,0.55)' : DASH.line}`, background: on ? 'rgba(248,181,0,0.12)' : 'transparent', color: on ? DASH.yellow : DASH.dim, fontSize: 13, fontWeight: 700, cursor: on ? 'pointer' : 'not-allowed', fontFamily: 'inherit', whiteSpace: 'nowrap' });
+
+// 前月比・前年比（％）。比べる月に数字が無いときは —
+const changePctText = (cur, prev) => {
+  if (prev == null || !(prev.count > 0) || !Number.isFinite(cur) || prev.value === 0) return '—';
+  const v = (cur - prev.value) / Math.abs(prev.value) * 100;
+  return `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(1)}%`;
+};
+// 粗利率の比べ方は「何ポイント上がった・下がった」
+const changePointText = (cur, prev) => {
+  if (prev == null || !(prev.count > 0) || cur == null || prev.value == null) return '—';
+  const v = cur - prev.value;
+  return `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(1)}pt`;
+};
+
+function DashBadge({ confirmed, closing }) {
+  return confirmed
+    ? <span data-badge="confirmed" title={closing?.confirmed_at ? `確定 ${String(closing.confirmed_at).slice(0, 10)}${closing.confirmed_by ? `・${closing.confirmed_by}` : ''}` : '確定'} style={{ display: 'inline-block', padding: '2px 9px', borderRadius: 99, fontSize: 12, fontWeight: 800, background: DASH.blue, color: '#04101F' }}>確定</span>
+    : <span data-badge="flash" style={{ display: 'inline-block', padding: '1px 8px', borderRadius: 99, fontSize: 12, fontWeight: 700, border: `1px solid ${DASH.sub}`, color: DASH.sub }}>速報</span>;
+}
+
+// 数字のカード（売上・粗利・粗利率・金属売上）
+function DashKpiCard({ id, label, value, color, ytd, mom, yoy, confirmed, closing, isMobile }) {
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} style={{ width:'100%', height:'auto', display:'block' }} role="img" aria-label="月別の工事売上と粗利のグラフ">
+    <div id={id} style={{ ...dashCard(isMobile), display: 'flex', flexDirection: 'column', gap: isMobile ? 4 : 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <span style={{ fontSize: isMobile ? 14 : 18, fontWeight: 800, color: DASH.text }}>{label}</span>
+        <DashBadge confirmed={confirmed} closing={closing} />
+      </div>
+      <div data-value style={{ fontSize: isMobile ? 'clamp(18px, 5.4vw, 30px)' : 'clamp(24px, 2.35vw, 48px)', fontWeight: 800, color, letterSpacing: '-0.01em', fontVariantNumeric: 'tabular-nums', lineHeight: 1.15, whiteSpace: 'nowrap' }}>{value}</div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: isMobile ? '2px 10px' : '4px 16px', fontSize: isMobile ? 12 : 15, color: DASH.sub, fontVariantNumeric: 'tabular-nums' }}>
+        <span data-ytd>年累計 <b style={{ color: DASH.text }}>{ytd}</b></span>
+        <span data-mom>前月比 <b style={{ color: DASH.text }}>{mom}</b></span>
+        {yoy != null && <span data-yoy>前年比 <b style={{ color: DASH.text }}>{yoy}</b></span>}
+      </div>
+    </div>
+  );
+}
+
+// 月次推移：売上（黄色）と粗利（オレンジ）の棒グラフ（1〜12月）。ライブラリは使わず SVG で描く
+function DashTrendChart({ year, months, selected, isMobile }) {
+  // スマホは狭い幅で描いて、字が小さくなりすぎないようにする
+  const W = isMobile ? 360 : 720, H = isMobile ? 230 : 300;
+  const padL = isMobile ? 44 : 64, padR = isMobile ? 4 : 8, padT = isMobile ? 20 : 28, padB = isMobile ? 26 : 34;
+  const vals = months.flatMap(m => [m.revenue, m.grossProfit]);
+  const rawMax = Math.max(0, ...vals), min = Math.min(0, ...vals);
+  const stepRaw = Math.max(rawMax - min, 1) / 4;
+  const mag = Math.pow(10, Math.floor(Math.log10(stepRaw)));
+  const step = [1, 2, 2.5, 5, 10].map(k => k * mag).find(s => s >= stepRaw) || stepRaw;
+  const max = Math.max(step, Math.ceil(rawMax / step) * step);
+  const low = Math.floor(min / step) * step;
+  const span = (max - low) || 1;
+  const y = (v) => padT + (max - v) / span * (H - padT - padB);
+  const groupW = (W - padL - padR) / 12;
+  const barW = groupW * 0.32;
+  const man = (v) => (v === 0 ? '0' : `${Math.round(v / 10000).toLocaleString()}万`);
+  const ticks = []; for (let v = low; v <= max + 1; v += step) ticks.push(v);
+  const fs = isMobile ? 11 : 14;
+  return (
+    <svg id="dash-trend-chart" viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }} role="img" aria-label={`${year}年の月ごとの売上と粗利`}>
       {ticks.map(v => (
         <g key={v}>
-          <line x1={padL} x2={W - padR} y1={y(v)} y2={y(v)} stroke={v === 0 ? 'rgba(255,255,255,0.25)' : 'rgba(255,255,255,0.08)'} />
-          <text x={padL - 4} y={y(v) + 3} textAnchor="end" fontSize={fs} fill="#888">{v === 0 ? '0' : man(v)}</text>
+          <line x1={padL} x2={W - padR} y1={y(v)} y2={y(v)} stroke={v === 0 ? 'rgba(241,245,251,0.35)' : 'rgba(148,178,220,0.13)'} />
+          <text x={padL - 8} y={y(v) + 5} textAnchor="end" fontSize={fs} fill={DASH.sub}>{man(v)}</text>
         </g>
       ))}
       {months.map((m, i) => {
-        const x0 = padL + i * groupW + groupW * 0.13;
+        const x0 = padL + i * groupW + groupW * 0.15;
+        const isSel = m.key === selected;
         const bar = (v, x, color, label) => (
-          <rect x={x} y={Math.min(y(v), y(0))} width={barW} height={Math.max(Math.abs(y(v) - y(0)), v !== 0 ? 1 : 0)} fill={color} rx="1.5">
-            <title>{`${m.label} ${label} ${salesYen(v)}`}</title>
+          <rect x={x} y={Math.min(y(v), y(0))} width={barW} height={Math.max(Math.abs(y(v) - y(0)), v !== 0 ? 1.5 : 0)} fill={color} rx="2" opacity={selected && !isSel ? 0.78 : 1}>
+            <title>{`${i + 1}月 ${label} ${salesYen(v)}${m.confirmed ? '（確定）' : ''}`}</title>
           </rect>
         );
         return (
-          <g key={m.key}>
-            {bar(m.revenue, x0, '#3B82F6', '工事売上')}
-            {bar(m.grossProfit, x0 + barW + groupW * 0.06, m.grossProfit >= 0 ? '#00D68F' : '#FF4D4D', '粗利')}
-            <text x={padL + i * groupW + groupW / 2} y={H - 7} textAnchor="middle" fontSize={fs} fill="#888">{i + 1}{isMobile ? '' : '月'}</text>
+          <g key={m.key} data-month={m.key}>
+            {isSel && <rect x={padL + i * groupW + 2} y={padT - 22} width={groupW - 4} height={H - padT - padB + 22} fill="rgba(248,181,0,0.08)" rx="6" />}
+            {m.count > 0 && bar(m.revenue, x0, DASH.yellow, '売上')}
+            {m.count > 0 && bar(m.grossProfit, x0 + barW + groupW * 0.06, DASH.orange, '粗利')}
+            <text x={padL + i * groupW + groupW / 2} y={H - (isMobile ? 8 : 10)} textAnchor="middle" fontSize={fs} fontWeight={isSel ? 800 : 500} fill={isSel ? DASH.text : DASH.sub}>{i + 1}{isMobile ? '' : '月'}</text>
           </g>
         );
       })}
@@ -9747,678 +10079,567 @@ function SalesBarChart({ months, isMobile }) {
   );
 }
 
-function AdminSalesTab({ isMobile }) {
-  const thisYear = new Date().getFullYear();
-  const [data, setData] = useState({ loading: true, error: '', projects: [], reports: [] });
-  const [year, setYear] = useState(thisYear);
-  const [person, setPerson] = useState('全員');
-  const [contract, setContract] = useState('全部');
-  const [openMonth, setOpenMonth] = useState(null);
-  const [openClient, setOpenClient] = useState(null);
-  const [showMissing, setShowMissing] = useState(false);
+// 粗利率の輪のメーター
+function DashRing({ rate, size = 54 }) {
+  const r = size / 2 - 5, c = 2 * Math.PI * r;
+  const p = rate == null ? 0 : Math.max(0, Math.min(100, rate)) / 100;
+  return (
+    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} style={{ flexShrink: 0 }} aria-label={`粗利率 ${salesPctText(rate)}`}>
+      <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="rgba(255,106,51,0.18)" strokeWidth="6" />
+      <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={DASH.orange} strokeWidth="6" strokeLinecap="round"
+        strokeDasharray={`${c * p} ${c}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />
+      <text x="50%" y="50%" dominantBaseline="central" textAnchor="middle" fontSize={size * 0.24} fontWeight="800" fill={DASH.orange}>{rate == null ? '—' : `${Math.round(rate)}%`}</text>
+    </svg>
+  );
+}
 
+// 顧客別：売上の横棒と粗利率（粗利の金額は出さない）
+function DashClientChart({ clients, isMobile }) {
+  if (!clients.length) return <div style={{ color: DASH.sub, fontSize: 14, padding: '18px 0' }}>この期間に請求した現場はありません。</div>;
+  const max = Math.max(...clients.map(c => c.revenue), 1);
+  const bar = (c) => (
+    <div style={{ height: isMobile ? 20 : 28, minWidth: 0 }}>
+      <div style={{ height: '100%', width: `${Math.max(c.revenue / max * 100, c.revenue > 0 ? 1.5 : 0)}%`, background: DASH.yellow, borderRadius: 4 }} />
+    </div>
+  );
+  const amount = (c) => <span data-amount style={{ fontSize: isMobile ? 13 : 16, fontWeight: 800, color: DASH.text, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', textAlign: 'right' }}>{salesYen(c.revenue)}</span>;
+  const ring = (c) => <DashRing rate={salesRateValue(c.grossProfit, c.revenue)} size={isMobile ? 48 : 56} />;
+  return (
+    <div id="dash-client-chart" style={{ display: 'flex', flexDirection: 'column', gap: isMobile ? 12 : 14 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: DASH.sub }}><span>売上</span><span>粗利率</span></div>
+      {clients.map(c => isMobile ? (
+        <div key={c.name} data-client={c.name} style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto 48px', gridTemplateRows: 'auto auto', alignItems: 'center', gap: '4px 10px' }}>
+          <div style={{ gridColumn: '1 / 3', fontSize: 14, fontWeight: 700, color: DASH.text, lineHeight: 1.35 }}>{c.name}</div>
+          <div style={{ gridColumn: 3, gridRow: '1 / 3' }}>{ring(c)}</div>
+          {bar(c)}
+          {amount(c)}
+        </div>
+      ) : (
+        <div key={c.name} data-client={c.name} style={{ display: 'grid', gridTemplateColumns: 'minmax(96px,210px) minmax(0,1fr) auto 56px', alignItems: 'center', gap: 12 }}>
+          <div style={{ fontSize: 15, fontWeight: 700, color: DASH.text, textAlign: 'right', lineHeight: 1.3 }}>{c.name}</div>
+          {bar(c)}
+          {amount(c)}
+          {ring(c)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ========== AdminPage（管理者ページ：会議用・販管費・営業利益・現場分析） ==========
+const ADMIN_MENU = [
+  { id: 'meeting', label: '会議用', Icon: BarChart3 },
+  { id: 'sga', label: '販管費・営業利益', Icon: TrendingUp },
+  { id: 'analysis', label: '現場分析', Icon: Activity },
+];
+function AdminPage({ currentUser, onLogout, onSessionEnd }) {
+  const today = React.useMemo(() => new Date(), []);
+  const thisMonth = monthOfDate(today);
+  const [menu, setMenu] = useState('meeting');
+  const [month, setMonth] = useState(() => shiftMonth(monthOfDate(today), -1)); // はじめは前月
+  const [scope, setScope] = useState('month'); // 顧客別・担当者別：'month'（選んだ月）／'ytd'（年累計）
+  const [data, setData] = useState({ loading: true, error: '', projects: [], reports: [], aliases: [], aliasError: '' });
+  const [admin, setAdmin] = useState({ loading: true, error: '', closings: [], sga: [] });
+  const [busy, setBusy] = useState(false);
+  const [showDiff, setShowDiff] = useState(false);
+  const [showDetail, setShowDetail] = useState(false);
+  const [showDone, setShowDone] = useState(false);
+  const [copied, setCopied] = useState('');
+  const [aliasDraft, setAliasDraft] = useState({});
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isMobile, setIsMobile] = useState(typeof window !== 'undefined' && window.innerWidth < 900);
+  // ログインが切れたときに呼ぶ関数（親の画面が描き直されても、読み込みをやり直さないように ref で持つ）
+  const sessionEndRef = useRef(onSessionEnd);
+  sessionEndRef.current = onSessionEnd;
+  const endSession = (e) => { window.alert(e.message); sessionEndRef.current?.(); };
   useEffect(() => {
-    let alive = true;
-    (async () => {
-      try {
-        const [projects, reports] = await Promise.all([
-          loadAllRowsForSales('project_info', '*', 'site_name.asc'),
-          loadAllRowsForSales('reports', 'id,site_name,work_details,waste_items,scrap_items', 'id.asc'),
-        ]);
-        if (alive) setData({ loading: false, error: '', projects, reports });
-      } catch (e) {
-        if (alive) setData({ loading: false, error: e?.message || String(e), projects: [], reports: [] });
-      }
-    })();
-    return () => { alive = false; };
+    const check = () => setIsMobile(window.innerWidth < 900);
+    check();
+    window.addEventListener('resize', check);
+    return () => window.removeEventListener('resize', check);
   }, []);
 
-  // 1現場ずつの金額（calcSiteMoney）
-  const sites = React.useMemo(() => {
-    const reportsBySite = new Map();
-    data.reports.forEach(r => {
-      if (!reportsBySite.has(r.site_name)) reportsBySite.set(r.site_name, []);
-      reportsBySite.get(r.site_name).push({ workDetails: r.work_details || {}, wasteItems: r.waste_items || [], scrapItems: r.scrap_items || [] });
-    });
-    return data.projects.filter(d => d.site_name).map(d => {
-      const money = calcSiteMoney(reportsBySite.get(d.site_name) || [], salesProjectInfoFromRow(d));
-      return {
-        siteName: d.site_name,
-        salesPerson: salesLabel(d.sales_person),
-        client: salesLabel(d.client),
-        // 請負区分は設定・編集と同じ決め方（DBの値、空なら発注者名から）
-        contractType: d.contract_type || resolveContractTypeByClient(d.client || ''),
-        status: (d.status === '着工前' || d.status === '進行中') ? '着工前・進行中' : (d.status || '着工前・進行中'),
-        invoiceMonth: normalizeInvoiceMonth(d.invoice_month),
-        revenue: money.revenue, cost: money.cost, grossProfit: money.grossProfit,
-        metalRevenue: money.metalRevenue, isProvisional: money.isProvisional,
-      };
-    });
-  }, [data]);
+  // 案件・日報・顧客の表示名：アプリの鍵（anon）で読む（職長の画面と同じ接続）
+  const loadData = useCallback(async () => {
+    try {
+      const [projects, reports, aliasRows] = await Promise.all([
+        loadAllRowsForSales('project_info', '*', 'site_name.asc'),
+        loadAllRowsForSales('reports', 'id,site_name,date,work_details,waste_items,scrap_items', 'id.asc'),
+        sb('client_aliases').select('select=client,display_name&order=client.asc').catch(() => null),
+      ]);
+      setData({ loading: false, error: '', projects, reports, aliases: Array.isArray(aliasRows) ? aliasRows : [], aliasError: Array.isArray(aliasRows) ? '' : '顧客の表示名の表を読めませんでした（発注者の名前のまま出しています）' });
+    } catch (e) {
+      setData(d => ({ ...d, loading: false, error: e?.message || String(e) }));
+    }
+  }, []);
+  // 月の確定・販管費：管理者の接続で読む
+  const loadAdmin = useCallback(async () => {
+    try {
+      const [closings, sga] = await Promise.all([
+        loadAllAdminRows('monthly_closings', '*', 'year_month.asc'),
+        loadAllAdminRows('sga_expenses', 'year_month,kubun,item,amount,sort_order', 'year_month.asc,sort_order.asc.nullslast,id.asc'),
+      ]);
+      setAdmin({ loading: false, error: '', closings, sga });
+    } catch (e) {
+      if (e instanceof AdminAuthError) { endSession(e); return; }
+      setAdmin(a => ({ ...a, loading: false, error: e?.message || String(e) }));
+    }
+  }, []);
+  useEffect(() => { loadData(); loadAdmin(); }, [loadData, loadAdmin]);
 
-  // 担当の選択肢：全員／営業担当1人ずつ（件数の多い順）／（未入力）
-  const personOptions = React.useMemo(() => {
-    const counts = new Map();
-    sites.forEach(s => counts.set(s.salesPerson, (counts.get(s.salesPerson) || 0) + 1));
-    const names = [...counts.keys()].filter(n => n !== SALES_UNSET).sort((a, b) => counts.get(b) - counts.get(a) || a.localeCompare(b, 'ja'));
-    return ['全員', ...names, ...(counts.has(SALES_UNSET) ? [SALES_UNSET] : [])];
-  }, [sites]);
-  const yearOptions = React.useMemo(() => {
-    const ys = new Set([thisYear]);
-    sites.forEach(s => { const m = /^(\d{4})-\d{2}$/.exec(s.invoiceMonth); if (m) ys.add(Number(m[1])); });
-    return [...ys].sort((a, b) => b - a);
-  }, [sites, thisYear]);
+  const book = React.useMemo(() => buildSalesBook({ projects: data.projects, reports: data.reports, aliases: data.aliases, today }), [data, today]);
+  const closingMap = React.useMemo(() => new Map(admin.closings.map(c => [c.year_month, c])), [admin.closings]);
+  const sgaByMonth = React.useMemo(() => {
+    const m = new Map();
+    admin.sga.forEach(r => { if (!m.has(r.year_month)) m.set(r.year_month, []); m.get(r.year_month).push(r); });
+    return m;
+  }, [admin.sga]);
+  // 月の数字：確定した月は確定のときの数字、ほかは今の計算
+  const monthView = useCallback((m) => {
+    const c = closingMap.get(m);
+    if (c?.confirmed && c.snapshot && c.snapshot.totals) {
+      const s = c.snapshot;
+      return { month: m, totals: s.totals, projects: s.projects || [], clients: s.clients || [], persons: s.persons || [], confirmed: true, closing: c };
+    }
+    return { ...summarizeSalesMonth(book.entries, m), confirmed: false, closing: c || null };
+  }, [closingMap, book]);
 
-  const scoped = sites.filter(s => (person === '全員' || s.salesPerson === person) && (contract === '全部' || s.contractType === contract));
-  const inYear = scoped.filter(s => /^\d{4}-\d{2}$/.test(s.invoiceMonth) && s.invoiceMonth.startsWith(`${year}-`));
-  const months = Array.from({ length: 12 }, (_, i) => {
+  // 選べる月：請求の記録がある月・確定した月と、今月・前月（新しい順）
+  const monthOptions = React.useMemo(() => {
+    const set = new Set([thisMonth, shiftMonth(thisMonth, -1), month]);
+    book.entries.forEach(e => set.add(e.month));
+    admin.closings.forEach(c => set.add(c.year_month));
+    const list = [...set].filter(isMonthText).sort();
+    const out = [];
+    for (let m = list[0]; m && m <= list[list.length - 1]; m = shiftMonth(m, 1)) out.push(m);
+    return out.reverse();
+  }, [book, admin.closings, thisMonth, month]);
+
+  const year = Number(month.slice(0, 4));
+  const view = monthView(month);
+  const live = view.confirmed ? summarizeSalesMonth(book.entries, month) : view;
+  const diffs = view.confirmed ? diffClosingProjects(view.projects, live.projects) : [];
+  const prevView = monthView(shiftMonth(month, -1));
+  const lastYearView = monthView(shiftMonth(month, -12));
+  const yearMonths = Array.from({ length: 12 }, (_, i) => {
     const key = `${year}-${String(i + 1).padStart(2, '0')}`;
-    const list = inYear.filter(s => s.invoiceMonth === key).sort((a, b) => b.revenue - a.revenue);
-    return { key, label: `${i + 1}月`, list, ...sumSalesSites(list) };
+    const v = monthView(key);
+    return { key, ...v.totals, confirmed: v.confirmed };
   });
-  const total = sumSalesSites(inYear);
-  const clientMap = new Map();
-  inYear.forEach(s => { if (!clientMap.has(s.client)) clientMap.set(s.client, []); clientMap.get(s.client).push(s); });
-  const clients = [...clientMap.entries()]
-    .map(([client, list]) => ({ client, list: [...list].sort((a, b) => b.revenue - a.revenue), ...sumSalesSites(list) }))
-    .sort((a, b) => b.revenue - a.revenue);
-  const missing = scoped.filter(s => s.status === '完了' && !s.invoiceMonth).sort((a, b) => a.siteName.localeCompare(b.siteName, 'ja'));
+  const ytdKeys = yearMonths.filter(m => m.key <= month).map(m => m.key);
+  const ytd = ytdKeys.reduce((t, k) => { const v = monthView(k).totals; return { count: t.count + v.count, revenue: t.revenue + v.revenue, cost: t.cost + v.cost, grossProfit: t.grossProfit + v.grossProfit, metal: t.metal + v.metal }; }, { count: 0, revenue: 0, cost: 0, grossProfit: 0, metal: 0 });
+  // 顧客別・担当者別（選んだ月／年累計）
+  const mergeNamed = (lists) => {
+    const map = new Map();
+    lists.flat().forEach(r => { const t = map.get(r.name) || { name: r.name, count: 0, revenue: 0, cost: 0, grossProfit: 0, metal: 0 }; map.set(r.name, { name: r.name, count: t.count + r.count, revenue: t.revenue + r.revenue, cost: t.cost + r.cost, grossProfit: t.grossProfit + r.grossProfit, metal: t.metal + r.metal }); });
+    return [...map.values()].sort((a, b) => b.revenue - a.revenue || a.name.localeCompare(b.name, 'ja'));
+  };
+  const clientRows = scope === 'month' ? view.clients : mergeNamed(ytdKeys.map(k => monthView(k).clients));
+  const personRows = scope === 'month' ? view.persons : mergeNamed(ytdKeys.map(k => monthView(k).persons));
+  const t = view.totals;
+  const rate = salesRateValue(t.grossProfit, t.revenue);
+  const cmp = (v, f) => (v && v.totals.count > 0 ? { count: v.totals.count, value: f(v.totals) } : null);
+  const isTrial = year === 2026;
+  const adminReady = !admin.loading && !admin.error;
+  const scopeLabel = scope === 'month' ? formatInvoiceMonth(month) : `${year}年1月〜${Number(month.slice(5))}月`;
+
+  // ---------- 確定する・確定を外す（管理者の接続） ----------
+  const confirmMonth = async () => {
+    if (!adminReady || busy) return;
+    const snap = summarizeSalesMonth(book.entries, month);
+    const sga = summarizeSgaMonth(sgaByMonth.get(month));
+    const notes = [];
+    if (!sga.entered) notes.push('・この月の販管費がまだ入っていません（販管費・営業利益は「未入力」のまま確定します）。');
+    if (month >= thisMonth) notes.push('・この月はまだ終わっていません。');
+    if (snap.totals.count === 0) notes.push('・この月に請求した現場がありません。');
+    const msg = `${formatInvoiceMonth(month)}を確定します。\n売上 ${salesYen(snap.totals.revenue)}・原価 ${salesYen(snap.totals.cost)}・粗利 ${salesYen(snap.totals.grossProfit)}\n確定すると、このあとは確定したときの数字を出します（直すときは確定を外して押し直します）。${notes.length ? `\n\n注意\n${notes.join('\n')}` : ''}\n\nこのまま確定しますか？`;
+    if (!window.confirm(msg)) return;
+    setBusy(true);
+    try {
+      const now = new Date().toISOString();
+      const snapshot = {
+        version: 1, month, savedAt: now,
+        totals: snap.totals, projects: snap.projects, clients: snap.clients, persons: snap.persons,
+        sga,
+        wip: { asOf: book.asOf, total: book.wip.reduce((s, w) => s + w.cost, 0), count: book.wip.length, sites: book.wip.map(w => ({ projectNumber: w.projectNumber, siteName: w.siteName, kind: w.kind, lastReportDate: w.lastReportDate, cost: w.cost, metal: w.metal, stale: w.stale })) },
+      };
+      const saved = await adminRest('monthly_closings', { method: 'POST', query: 'on_conflict=year_month', prefer: 'resolution=merge-duplicates,return=representation', body: { year_month: month, confirmed: true, snapshot, confirmed_at: now, confirmed_by: currentUser?.userId || '', updated_at: now } });
+      if (!Array.isArray(saved) || saved.length === 0) throw new Error('確定を保存できませんでした（管理者の印を確かめてください）');
+      await loadAdmin();
+    } catch (e) {
+      if (e instanceof AdminAuthError) { endSession(e); return; }
+      window.alert(`❌ 確定できませんでした\n${e?.message || e}`);
+    } finally { setBusy(false); }
+  };
+  const unconfirmMonth = async () => {
+    if (!adminReady || busy) return;
+    if (!window.confirm(`${formatInvoiceMonth(month)}の確定を外します。\nこのあとは、今の計算の数字（速報）を出します。確定したときの数字は消しません。\n\n確定を外しますか？`)) return;
+    setBusy(true);
+    try {
+      const saved = await adminRest('monthly_closings', { method: 'PATCH', query: `year_month=eq.${month}`, prefer: 'return=representation', body: { confirmed: false, updated_at: new Date().toISOString() } });
+      if (!Array.isArray(saved) || saved.length === 0) throw new Error('確定を外せませんでした（管理者の印を確かめてください）');
+      await loadAdmin();
+    } catch (e) {
+      if (e instanceof AdminAuthError) { endSession(e); return; }
+      window.alert(`❌ 確定を外せませんでした\n${e?.message || e}`);
+    } finally { setBusy(false); }
+  };
+
+  // ---------- 顧客の表示名（client_aliases。アプリの鍵で読み書き） ----------
+  const rawClients = React.useMemo(() => [...new Set(data.projects.map(d => String(d.client ?? '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ja')), [data.projects]);
+  const aliasOf = (c) => (data.aliases.find(a => String(a.client).trim() === c)?.display_name || '');
+  const saveAlias = async (client) => {
+    const name = String(aliasDraft[client] ?? aliasOf(client)).trim();
+    setBusy(true);
+    try {
+      if (!name || name === client) {
+        const ok = await sb('client_aliases').delete(`client=eq.${encodeURIComponent(client)}`);
+        if (!ok) throw new Error('消せませんでした');
+      } else {
+        await sb('client_aliases').upsert({ client, display_name: name, updated_at: new Date().toISOString() }, 'client');
+      }
+      setAliasDraft(d => { const n = { ...d }; delete n[client]; return n; });
+      await loadData();
+    } catch (e) {
+      window.alert(`❌ 顧客の表示名を保存できませんでした\n${e?.message || e}`);
+    } finally { setBusy(false); }
+  };
+
+  const copyTable = async (key, rows) => {
+    const ok = await copyTextToClipboard(toTsv(rows));
+    setCopied(ok ? key : `${key}:ng`);
+    setTimeout(() => setCopied(''), 2500);
+  };
 
   // ---------- 見た目 ----------
-  const card = { background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9, padding: isMobile ? '14px' : '18px 20px', marginBottom: isMobile ? 16 : 20 };
-  const cardTitle = { fontSize:13, fontWeight:600, marginBottom:10 };
-  const th = { padding:'8px 10px', fontSize:11, color:'#888', fontWeight:500, textAlign:'right', whiteSpace:'nowrap', borderBottom:'1px solid rgba(255,255,255,0.08)' };
-  const td = { padding:'9px 10px', fontSize:12, textAlign:'right', whiteSpace:'nowrap', fontFamily:"'SF Mono', monospace", borderBottom:'1px solid rgba(255,255,255,0.05)' };
-  const left = { textAlign:'left', fontFamily:'inherit' };
-  const selectStyle = { padding:'8px 10px', background:'#141414', color:'#EDEDED', border:'1px solid rgba(255,255,255,0.12)', borderRadius:7, fontSize:13, fontFamily:'inherit', minWidth: isMobile ? 0 : 120, width: isMobile ? '100%' : 'auto' };
-  const profitColor = (v) => (v < 0 ? '#FF4D4D' : '#EDEDED');
-  const kariBadge = <span style={{ marginLeft:6, padding:'1px 5px', borderRadius:4, fontSize:10, fontWeight:700, color:'#F5A623', background:'rgba(245,166,35,0.12)', border:'1px solid rgba(245,166,35,0.35)', fontFamily:'inherit' }}>仮</span>;
-  const kariCell = (t) => (t.provisionalCount > 0 ? <span style={{ color:'#F5A623' }}>{t.provisionalCount}件・{salesYen(t.provisionalRevenue)}</span> : <span style={{ color:'#555' }}>—</span>);
+  const card = dashCard(isMobile);
+  const cardTitle = { fontSize: isMobile ? 16 : 20, fontWeight: 800, color: DASH.text, margin: 0 };
+  const legendDot = (color) => <span style={{ display: 'inline-block', width: 12, height: 12, borderRadius: 3, background: color, marginRight: 6, verticalAlign: '-1px' }} />;
+  const sideW = 236;
+  const title = ADMIN_MENU.find(m => m.id === menu)?.label || '';
 
-  // 月か発注者の中の現場一覧
-  const siteList = (list) => (
-    <div style={{ padding:'6px 0 10px 12px' }}>
-      <table style={{ borderCollapse:'collapse', width:'100%' }}>
+  const monthSelect = (
+    <select id="dash-month" value={month} onChange={e => { setMonth(e.target.value); setShowDiff(false); }}
+      style={{ padding: isMobile ? '8px 10px' : '9px 14px', background: DASH.inner, color: DASH.text, border: `1px solid ${DASH.line}`, borderRadius: 10, fontSize: isMobile ? 15 : 17, fontWeight: 700, fontFamily: 'inherit' }}>
+      {monthOptions.map(m => <option key={m} value={m}>{formatInvoiceMonth(m)}</option>)}
+    </select>
+  );
+
+  const header = (
+    <div style={{ padding: isMobile ? '12px 16px' : '18px 32px', borderBottom: `1px solid ${DASH.line}`, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', background: 'rgba(10,22,40,0.92)', backdropFilter: 'blur(10px)', position: 'sticky', top: 0, zIndex: 5 }}>
+      {isMobile && (
+        <button aria-label="メニュー" onClick={() => setMobileMenuOpen(true)} style={{ background: 'transparent', border: 'none', color: DASH.text, cursor: 'pointer', padding: 4, display: 'flex' }}><Menu size={24} /></button>
+      )}
+      <h1 style={{ fontSize: isMobile ? 18 : 26, fontWeight: 800, margin: 0, color: DASH.text, flex: isMobile ? '1 1 auto' : '0 0 auto' }}>{title}</h1>
+      {menu !== 'analysis' && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginLeft: isMobile ? 0 : 'auto' }}>
+          {monthSelect}
+          <DashBadge confirmed={view.confirmed} closing={view.closing} />
+          {isTrial && <span id="dash-trial" style={{ fontSize: 12, fontWeight: 700, color: DASH.yellow, border: '1px solid rgba(248,181,0,0.5)', borderRadius: 99, padding: '1px 9px' }}>試験運用・参考値</span>}
+          {view.confirmed
+            ? <button id="dash-unconfirm" onClick={unconfirmMonth} disabled={!adminReady || busy} style={dashButton(adminReady && !busy)}>確定を外す</button>
+            : <button id="dash-confirm" onClick={confirmMonth} disabled={!adminReady || busy} style={dashButton(adminReady && !busy)}>この月を確定する</button>}
+        </div>
+      )}
+      {menu === 'analysis' && <span style={{ marginLeft: isMobile ? 0 : 'auto', fontSize: 14, color: DASH.sub }}>今日時点（{book.asOf}）</span>}
+    </div>
+  );
+
+  // 確定のあとに変わった現場
+  const diffNotice = view.confirmed && diffs.length > 0 && (
+    <div id="dash-diff" style={{ ...card, marginBottom: 16, borderColor: 'rgba(255,106,51,0.6)', background: 'rgba(255,106,51,0.08)' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+        <span style={{ fontSize: isMobile ? 14 : 16, fontWeight: 800, color: DASH.orange }}>
+          ⚠ 確定のあとに変わった現場があります（{diffs.length}現場・粗利の差 {diffs.reduce((s, d) => s + d.grossProfit, 0) >= 0 ? '+' : ''}{salesYen(diffs.reduce((s, d) => s + d.grossProfit, 0))}）
+        </span>
+        <button onClick={() => setShowDiff(v => !v)} style={{ ...dashButton(true), padding: '4px 10px', fontSize: 12 }}>{showDiff ? '閉じる' : '詳しく'}</button>
+      </div>
+      <div style={{ fontSize: 12, color: DASH.sub, marginTop: 6 }}>画面の数字は確定したときのままです。今の数字にするときは、確定を外して押し直してください。</div>
+      {showDiff && (
+        <div style={{ overflowX: 'auto', marginTop: 10 }}>
+          <table style={{ borderCollapse: 'collapse', width: '100%', minWidth: 560, color: DASH.text }}>
+            <thead><tr><th style={{ ...dashTh, ...dashLeft }}>工事番号</th><th style={{ ...dashTh, ...dashLeft }}>現場名</th><th style={dashTh}>売上の差</th><th style={dashTh}>原価の差</th><th style={dashTh}>粗利の差</th><th style={dashTh}>金属売上の差</th></tr></thead>
+            <tbody>{diffs.map(d => (
+              <tr key={d.key}><td style={{ ...dashTd, ...dashLeft }}>{d.projectNumber || '—'}</td><td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal' }}>{d.siteName}</td><td style={dashTd}>{salesYen(d.revenue)}</td><td style={dashTd}>{salesYen(d.cost)}</td><td style={dashTd}>{salesYen(d.grossProfit)}</td><td style={dashTd}>{salesYen(d.metal)}</td></tr>
+            ))}</tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+
+  const errorBox = (text, extra) => (
+    <div style={{ ...card, marginBottom: 16, borderColor: 'rgba(255,106,51,0.6)', color: DASH.orange, fontSize: 14 }}>{text}{extra}</div>
+  );
+
+  // ---------- 会議用 ----------
+  const yearRowsForCopy = () => [
+    ['月', '状態', '件数', '売上', '原価', '粗利', '粗利率', '金属売上'],
+    ...yearMonths.map(m => [`${Number(m.key.slice(5))}月`, m.confirmed ? '確定' : '速報', m.count, Math.round(m.revenue), Math.round(m.cost), Math.round(m.grossProfit), m.revenue > 0 ? (m.grossProfit / m.revenue * 100).toFixed(1) + '%' : '', Math.round(m.metal)]),
+  ];
+  const projectRowsForCopy = () => [
+    ['顧客', '工事番号', '案件名', '営業担当', '種類', '売上', '原価', '粗利', '粗利率', '金属売上'],
+    ...view.projects.map(p => [p.client, p.projectNumber, p.siteName, p.salesPerson, (p.kinds || []).join('・'), Math.round(p.revenue), Math.round(p.cost), Math.round(p.grossProfit), p.revenue > 0 ? (p.grossProfit / p.revenue * 100).toFixed(1) + '%' : '', Math.round(p.metal)]),
+    ['合計', '', `${t.count}件`, '', '', Math.round(t.revenue), Math.round(t.cost), Math.round(t.grossProfit), t.revenue > 0 ? (t.grossProfit / t.revenue * 100).toFixed(1) + '%' : '', Math.round(t.metal)],
+  ];
+  const copyButton = (key, rows) => (
+    <button id={`dash-copy-${key}`} onClick={() => copyTable(key, rows())} style={{ ...dashButton(true), padding: '5px 12px', fontSize: 12 }}>
+      {copied === key ? 'コピーしました' : copied === `${key}:ng` ? 'コピーできませんでした' : 'コピー（Excelに貼る）'}
+    </button>
+  );
+  const scopeToggle = (
+    <div style={{ display: 'inline-flex', padding: 3, borderRadius: 9, border: `1px solid ${DASH.line}`, background: DASH.inner }}>
+      {[['month', '選んだ月'], ['ytd', '年累計']].map(([v, l]) => (
+        <button key={v} id={`dash-scope-${v}`} onClick={() => setScope(v)} style={{ padding: '4px 12px', borderRadius: 7, border: 'none', background: scope === v ? 'rgba(248,181,0,0.16)' : 'transparent', color: scope === v ? DASH.yellow : DASH.sub, fontSize: 13, fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit' }}>{l}</button>
+      ))}
+    </div>
+  );
+
+  const meeting = (
+    <>
+      {diffNotice}
+      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? 'repeat(2, minmax(0,1fr))' : 'repeat(4, minmax(0,1fr))', gap: isMobile ? 10 : 16, marginBottom: isMobile ? 12 : 18 }}>
+        <DashKpiCard id="kpi-revenue" label="売上" color={DASH.yellow} value={salesYen(t.revenue)} ytd={salesYen(ytd.revenue)} isMobile={isMobile} confirmed={view.confirmed} closing={view.closing}
+          mom={changePctText(t.revenue, cmp(prevView, x => x.revenue))} yoy={lastYearView.totals.count > 0 ? changePctText(t.revenue, cmp(lastYearView, x => x.revenue)) : null} />
+        <DashKpiCard id="kpi-profit" label="粗利" color={DASH.orange} value={salesYen(t.grossProfit)} ytd={salesYen(ytd.grossProfit)} isMobile={isMobile} confirmed={view.confirmed} closing={view.closing}
+          mom={changePctText(t.grossProfit, cmp(prevView, x => x.grossProfit))} yoy={lastYearView.totals.count > 0 ? changePctText(t.grossProfit, cmp(lastYearView, x => x.grossProfit)) : null} />
+        <DashKpiCard id="kpi-rate" label="粗利率" color={DASH.orange} value={salesPctText(rate)} ytd={salesPctText(salesRateValue(ytd.grossProfit, ytd.revenue))} isMobile={isMobile} confirmed={view.confirmed} closing={view.closing}
+          mom={changePointText(rate, cmp(prevView, x => salesRateValue(x.grossProfit, x.revenue)))} yoy={lastYearView.totals.count > 0 ? changePointText(rate, cmp(lastYearView, x => salesRateValue(x.grossProfit, x.revenue))) : null} />
+        <DashKpiCard id="kpi-metal" label="金属売上" color={DASH.blue} value={salesYen(t.metal)} ytd={salesYen(ytd.metal)} isMobile={isMobile} confirmed={view.confirmed} closing={view.closing}
+          mom={changePctText(t.metal, cmp(prevView, x => x.metal))} yoy={lastYearView.totals.count > 0 ? changePctText(t.metal, cmp(lastYearView, x => x.metal)) : null} />
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0,1fr)' : 'minmax(0,1.15fr) minmax(0,1fr)', gap: isMobile ? 12 : 18, marginBottom: isMobile ? 12 : 18 }}>
+        <div style={card}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', marginBottom: 10 }}>
+            <h2 style={cardTitle}>月次推移（{year}年）</h2>
+            <span style={{ fontSize: 14, color: DASH.sub }}>{legendDot(DASH.yellow)}売上</span>
+            <span style={{ fontSize: 14, color: DASH.sub }}>{legendDot(DASH.orange)}粗利</span>
+          </div>
+          <DashTrendChart year={year} months={yearMonths} selected={month} isMobile={isMobile} />
+          <div style={{ fontSize: 12, color: DASH.dim, marginTop: 6 }}>確定した月は確定したときの数字、ほかの月は今の計算です。金属売上は粗利に入れていません。</div>
+        </div>
+        <div style={card}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+            <h2 style={cardTitle}>顧客別の売上と粗利率</h2>
+            <span style={{ marginLeft: 'auto' }}>{scopeToggle}</span>
+          </div>
+          <div style={{ fontSize: 13, color: DASH.sub, marginBottom: 10 }}>{scopeLabel}・発注者（紹介元）ごと</div>
+          <DashClientChart clients={clientRows} isMobile={isMobile} />
+        </div>
+      </div>
+      <div id="dash-persons" style={{ ...card, padding: isMobile ? '10px 14px' : '12px 22px', display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: isMobile ? '4px 14px' : '6px 26px', fontSize: isMobile ? 13 : 15, color: DASH.sub, marginBottom: 18 }}>
+        <span style={{ fontWeight: 700 }}>担当者別（{scopeLabel}）</span>
+        {personRows.length === 0 ? <span>—</span> : personRows.map(p => (
+          <span key={p.name} data-person={p.name}><b style={{ color: DASH.text }}>{p.name}</b>　売上 <b style={{ color: DASH.yellow }}>{salesYen(p.revenue)}</b>　粗利率 <b style={{ color: DASH.orange }}>{salesPctText(salesRateValue(p.grossProfit, p.revenue))}</b></span>
+        ))}
+      </div>
+
+      {/* 内訳（月報Excelとの見比べ用） */}
+      <div style={{ ...card, marginBottom: 18 }}>
+        <button id="dash-detail-toggle" onClick={() => setShowDetail(v => !v)} style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 10, background: 'transparent', border: 'none', color: DASH.text, cursor: 'pointer', padding: 0, fontFamily: 'inherit', textAlign: 'left' }}>
+          <span style={{ ...cardTitle, fontSize: isMobile ? 15 : 17 }}>{showDetail ? '▼' : '▶'} 内訳（月報Excelとの見比べ用）</span>
+        </button>
+        {showDetail && (
+          <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 22 }}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
+                <span style={{ fontSize: 15, fontWeight: 800 }}>月別（{year}年・請求月ごと）</span>
+                {copyButton('months', yearRowsForCopy)}
+              </div>
+              <div style={{ overflowX: 'auto' }}>
+                <table id="dash-month-table" style={{ borderCollapse: 'collapse', width: '100%', minWidth: 720, color: DASH.text }}>
+                  <thead><tr>{['月', '状態', '件数', '売上', '原価', '粗利', '粗利率', '金属売上'].map((h, i) => <th key={h} style={{ ...dashTh, ...(i < 2 ? dashLeft : {}) }}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {yearMonths.map(m => (
+                      <tr key={m.key} data-month={m.key} onClick={() => setMonth(m.key)} style={{ cursor: 'pointer', background: m.key === month ? 'rgba(248,181,0,0.08)' : undefined, color: m.count > 0 ? DASH.text : DASH.dim }}>
+                        <td style={{ ...dashTd, ...dashLeft }}>{Number(m.key.slice(5))}月</td>
+                        <td style={{ ...dashTd, ...dashLeft }}>{m.confirmed ? '確定' : '速報'}</td>
+                        <td style={dashTd}>{m.count}</td>
+                        <td style={dashTd}>{m.count ? salesYen(m.revenue) : '—'}</td>
+                        <td style={dashTd}>{m.count ? salesYen(m.cost) : '—'}</td>
+                        <td style={dashTd}>{m.count ? salesYen(m.grossProfit) : '—'}</td>
+                        <td style={dashTd}>{m.count ? salesPctText(salesRateValue(m.grossProfit, m.revenue)) : '—'}</td>
+                        <td style={dashTd}>{m.count ? salesYen(m.metal) : '—'}</td>
+                      </tr>
+                    ))}
+                    {(() => { const y = sumSalesRows([]); yearMonths.forEach(m => { y.count += m.count; y.revenue += m.revenue; y.cost += m.cost; y.grossProfit += m.grossProfit; y.metal += m.metal; }); return (
+                      <tr style={{ fontWeight: 800 }}>
+                        <td style={{ ...dashTd, ...dashLeft, borderTop: `2px solid ${DASH.line}` }}>{year}年 合計</td><td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }} />
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{y.count}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(y.revenue)}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(y.cost)}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(y.grossProfit)}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesPctText(salesRateValue(y.grossProfit, y.revenue))}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(y.metal)}</td>
+                      </tr>); })()}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ fontSize: 12, color: DASH.dim, marginTop: 6 }}>件数は、その月に請求した現場の数です（出来高の現場は、請求した月ごとに数えます）。行を押すと、その月を選びます。</div>
+            </div>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
+                <span style={{ fontSize: 15, fontWeight: 800 }}>案件ごと（{formatInvoiceMonth(month)}{view.confirmed ? '・確定したときの数字' : ''}）</span>
+                {copyButton('projects', projectRowsForCopy)}
+              </div>
+              <div style={{ overflowX: 'auto' }}>
+                <table id="dash-project-table" style={{ borderCollapse: 'collapse', width: '100%', minWidth: 900, color: DASH.text }}>
+                  <thead><tr>{['顧客', '工事番号', '案件名', '営業担当', '種類', '売上', '原価', '粗利', '粗利率', '金属売上'].map((h, i) => <th key={h} style={{ ...dashTh, ...(i < 5 ? dashLeft : {}) }}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {view.projects.length === 0 && <tr><td colSpan={10} style={{ ...dashTd, ...dashLeft, color: DASH.sub }}>この月に請求した現場はありません。</td></tr>}
+                    {view.projects.map(p => (
+                      <tr key={p.projectNumber || p.siteName} data-project={p.projectNumber || p.siteName}>
+                        <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal' }}>{p.client}</td>
+                        <td style={{ ...dashTd, ...dashLeft }}>{p.projectNumber || '—'}</td>
+                        <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal', minWidth: 180 }}>{p.siteName}</td>
+                        <td style={{ ...dashTd, ...dashLeft }}>{p.salesPerson}</td>
+                        <td style={{ ...dashTd, ...dashLeft }}>{(p.kinds || []).join('・')}</td>
+                        <td style={dashTd}>{salesYen(p.revenue)}</td>
+                        <td style={dashTd}>{salesYen(p.cost)}</td>
+                        <td style={dashTd}>{salesYen(p.grossProfit)}</td>
+                        <td style={dashTd}>{salesPctText(salesRateValue(p.grossProfit, p.revenue))}</td>
+                        <td style={dashTd}>{salesYen(p.metal)}</td>
+                      </tr>
+                    ))}
+                    {view.projects.length > 0 && (
+                      <tr style={{ fontWeight: 800 }}>
+                        <td colSpan={5} style={{ ...dashTd, ...dashLeft, borderTop: `2px solid ${DASH.line}` }}>合計（{t.count}件）</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(t.revenue)}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(t.cost)}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(t.grossProfit)}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesPctText(rate)}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(t.metal)}</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ fontSize: 12, color: DASH.dim, marginTop: 6, lineHeight: 1.6 }}>
+                一括の現場は、原価を全部その請求月に入れています。出来高の現場は、その請求月の末日までの日報・現場経費（計上月）の原価を入れ、残金に残りを全部入れています。
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 4 }}>顧客の表示名（会議で見せる名前）</div>
+              <div style={{ fontSize: 12, color: DASH.dim, marginBottom: 8 }}>同じ会社が別の書き方になっているときに、1つの名前にまとめます。空にして保存すると、発注者の名前のまま出します。</div>
+              {data.aliasError && <div style={{ fontSize: 12, color: DASH.orange, marginBottom: 8 }}>{data.aliasError}</div>}
+              <div style={{ display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0,1fr)' : 'repeat(2, minmax(0,1fr))', gap: '6px 18px' }}>
+                {rawClients.map(c => {
+                  const draft = aliasDraft[c] ?? aliasOf(c);
+                  const changed = String(draft).trim() !== aliasOf(c);
+                  return (
+                    <div key={c} data-alias={c} style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr) auto', gap: 6, alignItems: 'center' }}>
+                      <span style={{ fontSize: 13, color: DASH.sub, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={c}>{c}</span>
+                      <input value={draft} placeholder={c} onChange={e => setAliasDraft(d => ({ ...d, [c]: e.target.value }))}
+                        style={{ minWidth: 0, padding: '5px 8px', background: DASH.inner, color: DASH.text, border: `1px solid ${DASH.line}`, borderRadius: 7, fontSize: 13, fontFamily: 'inherit' }} />
+                      <button onClick={() => saveAlias(c)} disabled={!changed || busy} style={{ ...dashButton(changed && !busy), padding: '4px 10px', fontSize: 12 }}>保存</button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </>
+  );
+
+  // ---------- 現場分析（ステップ2では仕掛かりまで） ----------
+  const wipTotal = book.wip.reduce((s, w) => s + w.cost, 0);
+  const staleCount = book.wip.filter(w => w.stale).length;
+  const siteTable = (id, list, { showKind = false } = {}) => (
+    <div style={{ overflowX: 'auto' }}>
+      <table id={id} style={{ borderCollapse: 'collapse', width: '100%', minWidth: 620, color: DASH.text }}>
         <thead><tr>
-          <th style={{ ...th, ...left }}>現場名</th><th style={{ ...th, ...left }}>営業担当</th><th style={{ ...th, ...left }}>請求月</th><th style={th}>工事売上</th><th style={th}>粗利</th>
+          <th style={{ ...dashTh, ...dashLeft }}>工事番号</th><th style={{ ...dashTh, ...dashLeft }}>現場名</th>
+          {showKind && <th style={{ ...dashTh, ...dashLeft }}>中身</th>}
+          <th style={{ ...dashTh, ...dashLeft }}>最後の日報の日</th><th style={dashTh}>原価の合計</th>
         </tr></thead>
         <tbody>
-          {list.map(s => (
-            <tr key={s.siteName}>
-              <td style={{ ...td, ...left, whiteSpace:'normal', minWidth:140 }}>{s.siteName}</td>
-              <td style={{ ...td, ...left }}>{s.salesPerson}</td>
-              <td style={{ ...td, ...left }}>{formatInvoiceMonth(s.invoiceMonth)}</td>
-              <td style={td}>{salesYen(s.revenue)}{s.isProvisional && kariBadge}</td>
-              <td style={{ ...td, color: profitColor(s.grossProfit) }}>{salesYen(s.grossProfit)}</td>
+          {list.length === 0 && <tr><td colSpan={showKind ? 5 : 4} style={{ ...dashTd, ...dashLeft, color: DASH.sub }}>ありません。</td></tr>}
+          {list.map(w => (
+            <tr key={w.projectNumber || w.siteName} data-site={w.projectNumber || w.siteName} data-stale={w.stale ? '1' : '0'}>
+              <td style={{ ...dashTd, ...dashLeft }}>{w.projectNumber || '—'}</td>
+              <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal', minWidth: 200 }}>{w.stale && <span title="最後の日報から2か月以上たっています" style={{ color: DASH.orange, fontWeight: 800, marginRight: 6 }}>⚑</span>}{w.siteName}</td>
+              {showKind && <td style={{ ...dashTd, ...dashLeft }}>{w.kind}</td>}
+              <td style={{ ...dashTd, ...dashLeft, color: w.stale ? DASH.orange : DASH.text }}>{w.lastReportDate || '日報なし'}</td>
+              <td style={dashTd}>{salesYen(w.cost)}</td>
             </tr>
           ))}
         </tbody>
       </table>
     </div>
   );
-
-  if (data.loading) return <div style={{ textAlign:'center', padding:40, color:'#888' }}>売上を読み込み中...</div>;
-  if (data.error) return <div style={{ ...card, color:'#FF4D4D' }}>読み込めませんでした：{data.error}</div>;
-
-  return (
-    <div>
-      {/* 絞り込み */}
-      <div style={{ display:'grid', gridTemplateColumns: isMobile ? 'repeat(3, 1fr)' : 'repeat(3, auto)', justifyContent: isMobile ? 'stretch' : 'start', gap: isMobile ? 8 : 12, marginBottom:14 }}>
-        {[
-          ['年', year, v => { setYear(Number(v)); setOpenMonth(null); setOpenClient(null); }, yearOptions.map(y => [y, `${y}年`])],
-          ['担当', person, v => { setPerson(v); setOpenMonth(null); setOpenClient(null); }, personOptions.map(p => [p, p])],
-          ['請負区分', contract, v => { setContract(v); setOpenMonth(null); setOpenClient(null); }, ['全部', 'フェイス', '入間緑化'].map(c => [c, c])],
-        ].map(([label, value, onChange, options]) => (
-          <label key={label} style={{ display:'flex', flexDirection:'column', gap:4, fontSize:11, color:'#888', minWidth:0 }}>
-            {label}
-            <select value={value} onChange={e => onChange(e.target.value)} style={selectStyle}>
-              {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-            </select>
-          </label>
-        ))}
+  const analysis = (
+    <>
+      <div style={{ ...card, marginBottom: 18 }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 14, flexWrap: 'wrap', marginBottom: 6 }}>
+          <h2 style={cardTitle}>仕掛かり（今日時点）</h2>
+          <span id="wip-total" style={{ fontSize: isMobile ? 24 : 34, fontWeight: 800, color: DASH.blue, fontVariantNumeric: 'tabular-nums' }}>{salesYen(wipTotal)}</span>
+          <span style={{ fontSize: 14, color: DASH.sub }}>{book.wip.length}現場</span>
+        </div>
+        <div style={{ fontSize: 13, color: DASH.sub, lineHeight: 1.7, marginBottom: 10 }}>
+          まだ請求していない原価です（粗利には入れていません）。請求の記録が無い進行中の現場の原価と、出来高の途中の現場でまだどの請求にも入れていない原価を足しています。月を選んでも変わりません。
+          {staleCount > 0 && <><br /><span style={{ color: DASH.orange, fontWeight: 700 }}>⚑ 最後の日報から2か月以上たった現場：{staleCount}現場</span>（完了・請求のし忘れがないか確かめてください）</>}
+        </div>
+        {siteTable('wip-table', book.wip, { showKind: true })}
       </div>
-
-      {/* 完了なのに請求月が空の現場（集計に入らない） */}
-      <div style={{ marginBottom: isMobile ? 16 : 20 }}>
-        <button onClick={() => missing.length > 0 && setShowMissing(v => !v)}
-          style={{ width:'100%', textAlign:'left', padding:'10px 12px', borderRadius:8, cursor: missing.length > 0 ? 'pointer' : 'default', fontSize:13, fontFamily:'inherit',
-            background: missing.length > 0 ? 'rgba(245,166,35,0.08)' : '#0F0F0F', border: `1px solid ${missing.length > 0 ? 'rgba(245,166,35,0.4)' : 'rgba(255,255,255,0.08)'}`, color: missing.length > 0 ? '#F5A623' : '#888' }}>
-          {missing.length > 0 ? '⚠ ' : ''}完了なのに請求月が空の現場：<b>{missing.length}件</b>
-          {missing.length > 0 && <span style={{ float:'right' }}>{showMissing ? '閉じる ▲' : '一覧 ▼'}</span>}
+      <div style={{ ...card, marginBottom: 18 }}>
+        <button id="done-toggle" onClick={() => setShowDone(v => !v)} style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 10, background: 'transparent', border: 'none', color: DASH.text, cursor: 'pointer', padding: 0, fontFamily: 'inherit', textAlign: 'left', flexWrap: 'wrap' }}>
+          <span style={{ ...cardTitle, fontSize: isMobile ? 15 : 17 }}>{showDone ? '▼' : '▶'} 完了なのに請求の記録が無い現場</span>
+          <span id="done-count" style={{ fontSize: 15, color: DASH.orange, fontWeight: 800 }}>{book.doneWithoutBilling.length}現場</span>
         </button>
-        {showMissing && missing.length > 0 && (
-          <div style={{ ...card, marginTop:8, marginBottom:0, overflowX:'auto' }}>
-            <div style={{ fontSize:11, color:'#888', marginBottom:6 }}>この現場は集計に入っていません。設定・編集で請求月を入れると、その月に入ります。</div>
-            <table style={{ borderCollapse:'collapse', width:'100%' }}>
-              <thead><tr><th style={{ ...th, ...left }}>現場名</th><th style={{ ...th, ...left }}>営業担当</th><th style={{ ...th, ...left }}>発注者</th></tr></thead>
-              <tbody>
-                {missing.map(s => (
-                  <tr key={s.siteName}>
-                    <td style={{ ...td, ...left, whiteSpace:'normal', minWidth:140 }}>{s.siteName}</td>
-                    <td style={{ ...td, ...left }}>{s.salesPerson}</td>
-                    <td style={{ ...td, ...left, whiteSpace:'normal' }}>{s.client}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <div style={{ fontSize: 12, color: DASH.dim, marginTop: 6 }}>売上にも仕掛かりにも入れていません。請求の記録を入れると、その請求月に入ります。</div>
+        {showDone && <div style={{ marginTop: 10 }}>{siteTable('done-table', book.doneWithoutBilling)}</div>}
       </div>
+      <div style={{ ...card, color: DASH.sub, fontSize: 14 }}>予想と実績の差（その月に完了した現場の上位・下位5件）は、ステップ3で作ります。</div>
+    </>
+  );
 
-      {/* 月別の表 */}
-      <div style={card}>
-        <div style={cardTitle}>月別（{year}年・請求月ごと）</div>
-        <div style={{ fontSize:11, color:'#888', marginBottom:8, lineHeight:1.6 }}>
-          請求月が入っている現場だけを数えます。請求金額がまだ無い現場は、見積＋追加で「仮」として数えます。金属売上は工事売上・粗利に入れません。行を押すと現場の一覧が出ます。
-        </div>
-        <div style={{ overflowX:'auto' }}>
-          <table style={{ borderCollapse:'collapse', width:'100%', minWidth:720 }}>
-            <thead><tr>
-              <th style={{ ...th, ...left }}>月</th><th style={th}>件数</th><th style={th}>工事売上</th><th style={th}>うち仮</th><th style={th}>原価</th><th style={th}>粗利</th><th style={th}>粗利率</th><th style={th}>金属売上</th>
-            </tr></thead>
-            <tbody>
-              {months.map(m => (
-                <Fragment key={m.key}>
-                  <tr className={m.count > 0 ? 'admin-row' : undefined} onClick={() => m.count > 0 && setOpenMonth(openMonth === m.key ? null : m.key)} style={{ cursor: m.count > 0 ? 'pointer' : 'default', color: m.count > 0 ? '#EDEDED' : '#555' }}>
-                    <td style={{ ...td, ...left }}>{m.count > 0 ? (openMonth === m.key ? '▼ ' : '▶ ') : ''}{m.label}</td>
-                    <td style={td}>{m.count}</td>
-                    <td style={td}>{m.count > 0 ? salesYen(m.revenue) : '—'}</td>
-                    <td style={td}>{kariCell(m)}</td>
-                    <td style={td}>{m.count > 0 ? salesYen(m.cost) : '—'}</td>
-                    <td style={{ ...td, color: m.count > 0 ? profitColor(m.grossProfit) : undefined }}>{m.count > 0 ? salesYen(m.grossProfit) : '—'}</td>
-                    <td style={td}>{m.count > 0 ? salesRate(m.grossProfit, m.revenue) : '—'}</td>
-                    <td style={td}>{m.count > 0 ? salesYen(m.metalRevenue) : '—'}</td>
-                  </tr>
-                  {openMonth === m.key && <tr><td colSpan={8} style={{ padding:0, background:'#0B0B0B' }}>{siteList(m.list)}</td></tr>}
-                </Fragment>
-              ))}
-              <tr style={{ fontWeight:700 }}>
-                <td style={{ ...td, ...left, borderTop:'2px solid rgba(255,255,255,0.15)' }}>{year}年 合計</td>
-                <td style={{ ...td, borderTop:'2px solid rgba(255,255,255,0.15)' }}>{total.count}</td>
-                <td style={{ ...td, borderTop:'2px solid rgba(255,255,255,0.15)' }}>{salesYen(total.revenue)}</td>
-                <td style={{ ...td, borderTop:'2px solid rgba(255,255,255,0.15)' }}>{kariCell(total)}</td>
-                <td style={{ ...td, borderTop:'2px solid rgba(255,255,255,0.15)' }}>{salesYen(total.cost)}</td>
-                <td style={{ ...td, borderTop:'2px solid rgba(255,255,255,0.15)', color: profitColor(total.grossProfit) }}>{salesYen(total.grossProfit)}</td>
-                <td style={{ ...td, borderTop:'2px solid rgba(255,255,255,0.15)' }}>{salesRate(total.grossProfit, total.revenue)}</td>
-                <td style={{ ...td, borderTop:'2px solid rgba(255,255,255,0.15)' }}>{salesYen(total.metalRevenue)}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* 月別の棒グラフ */}
-      <div style={card}>
-        <div style={{ display:'flex', alignItems:'center', gap:14, marginBottom:8, flexWrap:'wrap' }}>
-          <div style={{ ...cardTitle, marginBottom:0 }}>月別グラフ（{year}年）</div>
-          <span style={{ fontSize:11, color:'#888', display:'flex', alignItems:'center', gap:5 }}><span style={{ width:10, height:10, borderRadius:2, background:'#3B82F6', display:'inline-block' }}/>工事売上</span>
-          <span style={{ fontSize:11, color:'#888', display:'flex', alignItems:'center', gap:5 }}><span style={{ width:10, height:10, borderRadius:2, background:'#00D68F', display:'inline-block' }}/>粗利（赤はマイナス）</span>
-        </div>
-        <SalesBarChart months={months} isMobile={isMobile} />
-      </div>
-
-      {/* 発注者別の表 */}
-      <div style={card}>
-        <div style={cardTitle}>発注者別（{year}年・工事売上の多い順）</div>
-        {clients.length === 0 ? (
-          <div style={{ fontSize:12, color:'#888', padding:'8px 0' }}>この範囲に、請求月の入った現場はありません。</div>
-        ) : (
-          <div style={{ overflowX:'auto' }}>
-            <table style={{ borderCollapse:'collapse', width:'100%', minWidth:520 }}>
-              <thead><tr>
-                <th style={{ ...th, ...left }}>発注者</th><th style={th}>件数</th><th style={th}>工事売上</th><th style={th}>粗利</th><th style={th}>粗利率</th>
-              </tr></thead>
-              <tbody>
-                {clients.map(c => (
-                  <Fragment key={c.client}>
-                    <tr className="admin-row" onClick={() => setOpenClient(openClient === c.client ? null : c.client)} style={{ cursor:'pointer' }}>
-                      <td style={{ ...td, ...left, whiteSpace:'normal' }}>{openClient === c.client ? '▼ ' : '▶ '}{c.client}</td>
-                      <td style={td}>{c.count}</td>
-                      <td style={td}>{salesYen(c.revenue)}{c.provisionalCount > 0 && kariBadge}</td>
-                      <td style={{ ...td, color: profitColor(c.grossProfit) }}>{salesYen(c.grossProfit)}</td>
-                      <td style={td}>{salesRate(c.grossProfit, c.revenue)}</td>
-                    </tr>
-                    {openClient === c.client && <tr><td colSpan={5} style={{ padding:0, background:'#0B0B0B' }}>{siteList(c.list)}</td></tr>}
-                  </Fragment>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+  // ---------- 販管費・営業利益（ステップ3で作る） ----------
+  const sgaMonth = summarizeSgaMonth(sgaByMonth.get(month));
+  const sgaPage = (
+    <div style={{ ...card, color: DASH.sub, fontSize: 14, lineHeight: 1.8 }}>
+      <div style={{ color: DASH.text, fontWeight: 800, fontSize: 16, marginBottom: 6 }}>販管費・営業利益の画面は、ステップ3で作ります。</div>
+      <div id="sga-status">{admin.loading ? '販管費の表を読み込み中…' : admin.error ? `販管費の表を読めませんでした：${admin.error}` : `販管費の表：読めました（全部で ${admin.sga.length} 行。${formatInvoiceMonth(month)}は${sgaMonth.entered ? `${sgaMonth.items.length}行・合計 ${salesYen(sgaMonth.total)}` : '未入力'}）`}</div>
+      <div id="closing-status">{admin.loading ? '' : admin.error ? '' : `月の確定の表：読めました（確定した月 ${admin.closings.filter(c => c.confirmed).length} か月）`}</div>
     </div>
   );
-}
 
-// ========== AdminPage (管理者ページ) ==========
-function AdminPage({ currentUser, onLogout }) {
-  const [adminTab, setAdminTab] = useState('dashboard');
-  const [sites, setSites] = useState([]);
-  const [reports, setReports] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [period, setPeriod] = useState('30d');
-  // ★ モバイル対応
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [isMobile, setIsMobile] = useState(typeof window !== 'undefined' && window.innerWidth < 768);
-  useEffect(() => {
-    const check = () => setIsMobile(window.innerWidth < 768);
-    check();
-    window.addEventListener('resize', check);
-    return () => window.removeEventListener('resize', check);
-  }, []);
-
-  // データ取得
-  useEffect(() => {
-    (async () => {
-      try {
-        const sitesData = await sb('sites').select('order=created_at.desc');
-        const reportsData = await sb('reports').select('order=date.desc&limit=1000');
-        setSites(Array.isArray(sitesData) ? sitesData : []);
-        setReports(Array.isArray(reportsData) ? reportsData : []);
-      } catch (e) { console.error('AdminPage load:', e); }
-      setLoading(false);
-    })();
-  }, []);
-
-  // 集計ロジック
-  const calcStats = () => {
-    const now = new Date();
-    const thisMonth = now.getFullYear() * 100 + now.getMonth() + 1;
-    const lastMonth = now.getMonth() === 0 ? (now.getFullYear() - 1) * 100 + 12 : now.getFullYear() * 100 + now.getMonth();
-
-    let mRevenue = 0, mCost = 0, lRevenue = 0, lCost = 0;
-    const siteStats = {};
-
-    reports.forEach(r => {
-      if (!r.date) return;
-      const d = new Date(r.date);
-      const ym = d.getFullYear() * 100 + d.getMonth() + 1;
-      const siteName = r.site_name || '';
-
-      // 日報から原価を計算 (workDetails内のコストデータ)
-      const wd = r.work_details || {};
-      const selfCost = (wd.selfWorkers || 0) * 20000;
-      const envCost = (wd.envWorkers || 0) * 20000;
-      const extCost = (wd.extWorkers || 0) * 22000;
-      const vehCost = (wd.vehicles || []).reduce((s, v) => s + (Number(v.unitPrice) || 0), 0);
-      const transCost = (wd.transportEntries || []).reduce((s, t) => s + (Number(t.amount) || 0), 0);
-      const dispCost = (r.waste_items || []).reduce((s, w) => s + (Number(w.disposalCost) || 0), 0);
-      const totalCost = selfCost + envCost + extCost + vehCost + transCost + dispCost;
-
-      if (ym === thisMonth) { mCost += totalCost; }
-      if (ym === lastMonth) { lCost += totalCost; }
-
-      if (!siteStats[siteName]) siteStats[siteName] = { cost: 0, count: 0 };
-      siteStats[siteName].cost += totalCost;
-      siteStats[siteName].count++;
-    });
-
-    // 売上: sitesの contract_amount をプロジェクト完了時に計上する簡易バージョン
-    sites.forEach(s => {
-      const amt = Number(s.contract_amount) || 0;
-      // 今月の進行中現場の受注金額を暫定的に今月売上とする
-      if (s.status === '着工前・進行中' || s.status === '進行中' || s.status === '着工前' || !s.status) mRevenue += amt * 0.3; // 進捗30%と仮定
-      if (s.status === '完了') mRevenue += amt * 0.1;
-    });
-
-    const mProfit = mRevenue - mCost;
-    const profitRate = mRevenue > 0 ? (mProfit / mRevenue * 100) : 0;
-    const inProgressCount = sites.filter(s => s.status === '着工前・進行中' || s.status === '進行中' || s.status === '着工前' || !s.status).length;
-    const completingCount = sites.filter(s => {
-      if (!s.end_date) return false;
-      const end = new Date(s.end_date);
-      const monthLater = new Date(); monthLater.setMonth(monthLater.getMonth() + 1);
-      return end <= monthLater && (s.status === '着工前・進行中' || s.status === '進行中' || s.status === '着工前' || !s.status);
-    }).length;
-
-    return { mRevenue, mCost, mProfit, profitRate, lRevenue, lCost, inProgressCount, completingCount, siteStats };
-  };
-
-  const stats = calcStats();
-  const prevDiff = stats.lCost > 0 ? ((stats.mCost - stats.lCost) / stats.lCost * 100).toFixed(1) : 0;
-
-  // 過去12ヶ月の月次推移
-  const monthlyData = (() => {
-    const months = [];
-    const now = new Date();
-    for (let i = 11; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const ym = d.getFullYear() * 100 + d.getMonth() + 1;
-      const label = `${d.getMonth() + 1}月`;
-      let cost = 0;
-      reports.forEach(r => {
-        if (!r.date) return;
-        const rd = new Date(r.date);
-        if (rd.getFullYear() * 100 + rd.getMonth() + 1 === ym) {
-          const wd = r.work_details || {};
-          cost += (wd.selfWorkers || 0) * 20000 + (wd.envWorkers || 0) * 20000 + (wd.extWorkers || 0) * 22000 +
-                  (wd.vehicles || []).reduce((s, v) => s + (Number(v.unitPrice) || 0), 0) +
-                  (wd.transportEntries || []).reduce((s, t) => s + (Number(t.amount) || 0), 0) +
-                  (r.waste_items || []).reduce((s, w) => s + (Number(w.disposalCost) || 0), 0);
-        }
-      });
-      months.push({ label, cost, revenue: cost * 1.3 });
-    }
-    return months;
-  })();
-
-  const maxY = Math.max(1000000, ...monthlyData.map(m => m.revenue));
-
-  // 現場別ランキング
-  const siteRanking = sites
-    .filter(s => s.status === '着工前・進行中' || s.status === '進行中' || s.status === '着工前' || s.status === '完了' || !s.status)
-    .map(s => {
-      const cost = stats.siteStats[s.name]?.cost || 0;
-      const revenue = (Number(s.contract_amount) || 0) * 0.3;
-      return { ...s, cost, revenue, profit: revenue - cost, rate: revenue > 0 ? (revenue - cost) / revenue * 100 : 0 };
-    })
-    .sort((a, b) => b.profit - a.profit)
-    .slice(0, 5);
-
-  const fmt = (n) => '¥' + Math.round(n).toLocaleString();
-  const fmtM = (n) => {
-    if (n >= 10000000) return '¥' + (n / 10000000).toFixed(1) + '千万';
-    if (n >= 1000000) return '¥' + (n / 1000000).toFixed(1) + 'M';
-    if (n >= 10000) return '¥' + Math.round(n / 10000) + '万';
-    return '¥' + Math.round(n).toLocaleString();
-  };
-
-  // ========== UI ==========
   return (
-    <div style={{ background:'#0A0A0A', color:'#EDEDED', minHeight:'100vh', fontFamily:"'Inter', -apple-system, 'Hiragino Sans', sans-serif" }}>
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-        @keyframes shimmer { 0%{opacity:.4}50%{opacity:1}100%{opacity:.4} }
-        .admin-nav-item:hover { background:#141414 !important; color:#EDEDED !important; }
-        .admin-card:hover { border-color:rgba(255,255,255,0.12) !important; }
-        .admin-row:hover td { background:#141414 !important; }
-      `}</style>
-
-      {/* モバイル用オーバーレイ */}
-      {isMobile && mobileMenuOpen && (
-        <div onClick={() => setMobileMenuOpen(false)}
-          style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.6)', zIndex:9, backdropFilter:'blur(4px)' }}/>
-      )}
-
-      {/* サイドバー */}
-      <aside style={{ 
-        position:'fixed', top:0, left:0, bottom:0, 
-        width: isMobile ? 260 : 220, 
-        background:'#0F0F0F', 
-        borderRight:'1px solid rgba(255,255,255,0.08)', 
-        padding:'20px 14px', 
-        zIndex:10,
-        transform: (isMobile && !mobileMenuOpen) ? 'translateX(-100%)' : 'translateX(0)',
-        transition:'transform .25s cubic-bezier(0.4, 0, 0.2, 1)',
-        overflowY:'auto'
-      }}>
-        <div style={{ display:'flex', alignItems:'center', gap:8, padding:'0 8px', marginBottom:28 }}>
-          <div style={{ width:28, height:28, borderRadius:6, background:'linear-gradient(135deg,#00D68F,#00A86B)', display:'flex', alignItems:'center', justifyContent:'center', fontWeight:800, color:'#000', fontSize:14 }}>W</div>
-          <div style={{ fontWeight:700, fontSize:15, letterSpacing:'-0.01em', flex:1 }}>Wac Admin</div>
-          {isMobile && (
-            <button onClick={() => setMobileMenuOpen(false)} style={{ background:'transparent', border:'none', color:'#888', cursor:'pointer', fontSize:18, padding:4 }}>✕</button>
-          )}
-        </div>
-
-        <div style={{ marginBottom:20 }}>
-          <div style={{ fontSize:10, color:'#555', textTransform:'uppercase', letterSpacing:'0.1em', padding:'0 10px', marginBottom:6, fontWeight:600 }}>Overview</div>
-          {[
-            ['dashboard', '📊', 'ダッシュボード'],
-            ['sales', '💴', '売上'],
-            ['budget', '🎯', '予算・実績'],
-            ['analysis', '📈', '分析'],
-          ].map(([id, icon, label]) => (
-            <div key={id} className="admin-nav-item" onClick={() => { setAdminTab(id); setMobileMenuOpen(false); }}
-              style={{ display:'flex', alignItems:'center', gap:9, padding:'7px 10px', borderRadius:6, color: adminTab===id ? '#EDEDED' : '#888', cursor:'pointer', fontSize:13, fontWeight:500, background: adminTab===id ? '#141414' : 'transparent', position:'relative' }}>
-              {adminTab===id && <div style={{ position:'absolute', left:-2, top:6, bottom:6, width:3, background:'#00D68F', borderRadius:2 }}/>}
-              <span style={{ fontSize:14 }}>{icon}</span>{label}
-            </div>
-          ))}
-        </div>
-
-        <div style={{ marginBottom:20 }}>
-          <div style={{ fontSize:10, color:'#555', textTransform:'uppercase', letterSpacing:'0.1em', padding:'0 10px', marginBottom:6, fontWeight:600 }}>Management</div>
-          {[
-            ['sites', '🏗', '現場管理'],
-            ['master', '🗂', 'マスタ'],
-            ['users', '👥', 'ユーザー'],
-          ].map(([id, icon, label]) => (
-            <div key={id} className="admin-nav-item" onClick={() => { setAdminTab(id); setMobileMenuOpen(false); }}
-              style={{ display:'flex', alignItems:'center', gap:9, padding:'7px 10px', borderRadius:6, color: adminTab===id ? '#EDEDED' : '#888', cursor:'pointer', fontSize:13, fontWeight:500, background: adminTab===id ? '#141414' : 'transparent' }}>
-              <span style={{ fontSize:14 }}>{icon}</span>{label}
-            </div>
-          ))}
-        </div>
-
-        <div style={{ position:'absolute', bottom:20, left:14, right:14 }}>
-          <div style={{ padding:'10px', background:'#141414', borderRadius:6, display:'flex', alignItems:'center', gap:8 }}>
-            <div style={{ width:28, height:28, borderRadius:'50%', background:'#2D3548', display:'flex', alignItems:'center', justifyContent:'center', fontSize:11, fontWeight:700 }}>AD</div>
-            <div style={{ flex:1, fontSize:12 }}>
-              <div style={{ fontWeight:600 }}>{currentUser?.userId || 'admin'}</div>
-              <div style={{ fontSize:10, color:'#888' }}>管理者</div>
-            </div>
-            <button onClick={onLogout} style={{ background:'transparent', border:'none', color:'#888', cursor:'pointer', fontSize:14 }}>⎋</button>
+    <div style={{ background: DASH.bg, color: DASH.text, minHeight: '100vh', fontFamily: "'Inter', -apple-system, 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', sans-serif" }}>
+      {isMobile && mobileMenuOpen && <div onClick={() => setMobileMenuOpen(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', zIndex: 9 }} />}
+      <aside style={{ position: 'fixed', top: 0, left: 0, bottom: 0, width: sideW, background: DASH.side, borderRight: `1px solid ${DASH.line}`, padding: '20px 14px', zIndex: 10, display: 'flex', flexDirection: 'column', transform: isMobile && !mobileMenuOpen ? 'translateX(-100%)' : 'translateX(0)', transition: 'transform .25s ease' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '0 8px', marginBottom: 28 }}>
+          <div style={{ width: 30, height: 30, borderRadius: 7, background: DASH.yellow, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, color: '#0A1628', fontSize: 16 }}>W</div>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 800, fontSize: 16 }}>Wac 管理者</div>
+            <div style={{ fontSize: 11, color: DASH.sub }}>東京営業所</div>
           </div>
+          {isMobile && <button aria-label="閉じる" onClick={() => setMobileMenuOpen(false)} style={{ background: 'transparent', border: 'none', color: DASH.sub, cursor: 'pointer', display: 'flex' }}><X size={20} /></button>}
+        </div>
+        <nav style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {ADMIN_MENU.map(({ id, label, Icon }) => (
+            <button key={id} id={`admin-menu-${id}`} onClick={() => { setMenu(id); setMobileMenuOpen(false); }}
+              style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 12px', borderRadius: 10, border: 'none', cursor: 'pointer', fontFamily: 'inherit', fontSize: 15, fontWeight: 700, textAlign: 'left', background: menu === id ? 'rgba(248,181,0,0.13)' : 'transparent', color: menu === id ? DASH.yellow : DASH.sub, boxShadow: menu === id ? `inset 3px 0 0 ${DASH.yellow}` : 'none' }}>
+              <Icon size={18} />{label}
+            </button>
+          ))}
+        </nav>
+        <div style={{ marginTop: 'auto', padding: 10, borderRadius: 10, background: DASH.inner, fontSize: 12 }}>
+          <div style={{ fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={currentUser?.userId || ''}>{currentUser?.userId || ''}</div>
+          <div id="admin-connection" style={{ color: admin.error ? DASH.orange : DASH.sub, marginTop: 2 }}>{admin.loading ? '管理者の接続：確かめ中…' : admin.error ? '管理者の接続：読めません' : '管理者の接続：OK'}</div>
+          <button id="admin-logout" onClick={onLogout} style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 6, background: 'transparent', border: `1px solid ${DASH.line}`, color: DASH.sub, borderRadius: 8, padding: '6px 10px', cursor: 'pointer', fontFamily: 'inherit', fontSize: 12, width: '100%' }}><LogOut size={14} />ログアウト</button>
         </div>
       </aside>
-
-      {/* メイン */}
-      <main style={{ marginLeft: isMobile ? 0 : 220, minHeight:'100vh' }}>
-        {/* ヘッダー */}
-        <div style={{ padding: isMobile ? '14px 16px' : '20px 32px', borderBottom:'1px solid rgba(255,255,255,0.08)', display:'flex', justifyContent:'space-between', alignItems:'center', background:'rgba(10,10,10,0.85)', backdropFilter:'blur(12px)', position:'sticky', top:0, zIndex:5, gap:10 }}>
-          {isMobile && (
-            <button onClick={() => setMobileMenuOpen(true)} style={{ background:'transparent', border:'none', color:'#EDEDED', cursor:'pointer', padding:6, marginLeft:-6, display:'flex', alignItems:'center' }}>
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
-            </button>
-          )}
-          <div style={{ flex:1, minWidth:0 }}>
-            <h1 style={{ fontSize: isMobile ? 16 : 20, fontWeight:600, letterSpacing:'-0.01em', margin:0, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>
-              {adminTab==='dashboard' ? 'ダッシュボード' : adminTab==='sales' ? '売上' : adminTab==='budget' ? '予算・実績' : adminTab==='analysis' ? '分析' : adminTab==='sites' ? '現場管理' : adminTab==='master' ? 'マスタ' : adminTab==='users' ? 'ユーザー' : ''}
-            </h1>
-            {!isMobile && <div style={{ fontSize:12, color:'#888', marginTop:2 }}>リアルタイム経営状況 · {new Date().getFullYear()}年{new Date().getMonth()+1}月</div>}
-          </div>
-          {/* 期間の切り替えはダッシュボード用。売上タブは自分の絞り込み（年・担当・請負区分）を使うので出さない */}
-          {adminTab !== 'sales' && (
-          <div style={{ display:'flex', gap:2, padding:3, background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:7, flexShrink:0 }}>
-            {[['24h','24h'],['7d','7d'],['30d','30d'],['1y','1y']].map(([v,l]) => (
-              <button key={v} onClick={()=>setPeriod(v)} style={{ padding: isMobile ? '4px 8px' : '5px 12px', background: period===v?'#141414':'transparent', border:'none', color: period===v?'#EDEDED':'#888', fontSize: isMobile ? 11 : 12, cursor:'pointer', borderRadius:5, fontFamily:'inherit', fontWeight: period===v?600:500 }}>{l}</button>
-            ))}
-          </div>
-          )}
-        </div>
-
-        {/* コンテンツ */}
-        <div style={{ padding: isMobile ? '16px' : '24px 32px' }}>
-
-        {loading && <div style={{ textAlign:'center', padding:40, color:'#888' }}>読み込み中...</div>}
-
-        {!loading && adminTab === 'dashboard' && (
-          <>
-            {/* KPI 4カード */}
-            <div style={{ display:'grid', gridTemplateColumns: isMobile ? 'repeat(2,1fr)' : 'repeat(4,1fr)', gap: isMobile ? 8 : 12, marginBottom: isMobile ? 20 : 28 }}>
-              <div className="admin-card" style={{ padding: isMobile?'14px':'18px 20px', background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9 }}>
-                <div style={{ fontSize:11, color:'#888', fontWeight:500, marginBottom:6 }}>📈 今月売上</div>
-                <div style={{ fontSize: isMobile?20:26, fontWeight:600, letterSpacing:'-0.02em', fontFamily:"'SF Mono', monospace" }}>{fmtM(stats.mRevenue)}</div>
-                <div style={{ fontSize:12, marginTop:8, color:'#888' }}>暫定 · 契約額×進捗</div>
-              </div>
-              <div className="admin-card" style={{ padding: isMobile?'14px':'18px 20px', background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9 }}>
-                <div style={{ fontSize:11, color:'#888', fontWeight:500, marginBottom:6 }}>📦 今月原価</div>
-                <div style={{ fontSize: isMobile?20:26, fontWeight:600, letterSpacing:'-0.02em', fontFamily:"'SF Mono', monospace" }}>{fmtM(stats.mCost)}</div>
-                <div style={{ fontSize:12, marginTop:8, color: Number(prevDiff) > 0 ? '#FF4D4D' : '#00D68F' }}>
-                  {Number(prevDiff) > 0 ? '↑' : '↓'} {Math.abs(Number(prevDiff))}% 前月比
-                </div>
-              </div>
-              <div className="admin-card" style={{ padding: isMobile?'14px':'18px 20px', background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9 }}>
-                <div style={{ fontSize:11, color:'#888', fontWeight:500, marginBottom:6 }}>✨ 粗利</div>
-                <div style={{ fontSize: isMobile?20:26, fontWeight:600, letterSpacing:'-0.02em', fontFamily:"'SF Mono', monospace", color: stats.mProfit >= 0 ? '#EDEDED' : '#FF4D4D' }}>{fmtM(stats.mProfit)}</div>
-                <div style={{ fontSize:12, marginTop:8, color: stats.profitRate >= 30 ? '#00D68F' : '#F5A623' }}>粗利率 {stats.profitRate.toFixed(1)}%</div>
-              </div>
-              <div className="admin-card" style={{ padding: isMobile?'14px':'18px 20px', background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9 }}>
-                <div style={{ fontSize:11, color:'#888', fontWeight:500, marginBottom:6 }}>🏗 着工前・進行中現場</div>
-                <div style={{ fontSize: isMobile?20:26, fontWeight:600, letterSpacing:'-0.02em', fontFamily:"'SF Mono', monospace" }}>{stats.inProgressCount}<span style={{ fontSize:13, color:'#888', fontWeight:500, marginLeft:2 }}>件</span></div>
-                <div style={{ fontSize:12, marginTop:8, color:'#888' }}>完了予定 {stats.completingCount}件</div>
-              </div>
-            </div>
-
-            {/* 売上・粗利推移 */}
-            <div style={{ background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9, marginBottom:12 }}>
-              <div style={{ padding: isMobile?'12px 14px':'16px 20px', borderBottom:'1px solid rgba(255,255,255,0.08)', display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:8 }}>
-                <div>
-                  <div style={{ fontSize:13, fontWeight:600, letterSpacing:'-0.01em' }}>📊 月次推移</div>
-                  <div style={{ fontSize:11, color:'#888', marginTop:2 }}>過去12ヶ月 · 原価ベース</div>
-                </div>
-                <div style={{ display:'flex', gap:14, fontSize:11, color:'#888' }}>
-                  <span style={{ display:'flex', alignItems:'center', gap:5 }}><span style={{ width:10, height:2, background:'#00D68F' }}/>売上</span>
-                  <span style={{ display:'flex', alignItems:'center', gap:5 }}><span style={{ width:10, height:2, background:'#F5A623' }}/>原価</span>
-                </div>
-              </div>
-              <div style={{ padding: isMobile?12:20 }}>
-                <svg viewBox="0 0 600 200" preserveAspectRatio="none" style={{ width:'100%', height: isMobile ? 160 : 200 }}>
-                  <line x1="0" y1="50" x2="600" y2="50" stroke="rgba(255,255,255,0.04)"/>
-                  <line x1="0" y1="100" x2="600" y2="100" stroke="rgba(255,255,255,0.04)"/>
-                  <line x1="0" y1="150" x2="600" y2="150" stroke="rgba(255,255,255,0.04)"/>
-                  <defs>
-                    <linearGradient id="gradSales" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#00D68F" stopOpacity="0.3"/>
-                      <stop offset="100%" stopColor="#00D68F" stopOpacity="0"/>
-                    </linearGradient>
-                    <linearGradient id="gradCost" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#F5A623" stopOpacity="0.15"/>
-                      <stop offset="100%" stopColor="#F5A623" stopOpacity="0"/>
-                    </linearGradient>
-                  </defs>
-                  {(() => {
-                    const w = 600, h = 200;
-                    const step = w / (monthlyData.length - 1);
-                    const scaleY = (v) => h - (v / maxY) * (h - 20);
-                    const salesPoints = monthlyData.map((m, i) => `${i * step},${scaleY(m.revenue)}`).join(' L ');
-                    const costPoints = monthlyData.map((m, i) => `${i * step},${scaleY(m.cost)}`).join(' L ');
-                    return (
-                      <>
-                        <path d={`M ${salesPoints} L ${w},${h} L 0,${h} Z`} fill="url(#gradSales)"/>
-                        <path d={`M ${costPoints} L ${w},${h} L 0,${h} Z`} fill="url(#gradCost)"/>
-                        <path d={`M ${salesPoints}`} fill="none" stroke="#00D68F" strokeWidth="1.8"/>
-                        <path d={`M ${costPoints}`} fill="none" stroke="#F5A623" strokeWidth="1.8"/>
-                        {monthlyData.map((m, i) => (
-                          <g key={i}>
-                            <text x={i * step} y={h - 3} textAnchor="middle" fill="#555" fontSize="9">{m.label}</text>
-                          </g>
-                        ))}
-                      </>
-                    );
-                  })()}
-                </svg>
-              </div>
-            </div>
-
-            {/* 現場パフォーマンス */}
-            <div style={{ background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9 }}>
-              <div style={{ padding:'16px 20px', borderBottom:'1px solid rgba(255,255,255,0.08)' }}>
-                <div style={{ fontSize:13, fontWeight:600 }}>🏆 現場パフォーマンス</div>
-                <div style={{ fontSize:11, color:'#888', marginTop:2 }}>今月の粗利 · TOP 5</div>
-              </div>
-              <div style={{ overflowX:'auto' }}>
-              <table style={{ width:'100%', borderCollapse:'collapse', fontSize:13, minWidth: isMobile ? 600 : 'auto' }}>
-                <thead>
-                  <tr style={{ borderBottom:'1px solid rgba(255,255,255,0.08)' }}>
-                    <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'left', color:'#888', fontSize:11, fontWeight:500, textTransform:'uppercase', letterSpacing:'.08em' }}>#</th>
-                    <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'left', color:'#888', fontSize:11, fontWeight:500, textTransform:'uppercase', letterSpacing:'.08em' }}>現場</th>
-                    <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'left', color:'#888', fontSize:11, fontWeight:500, textTransform:'uppercase', letterSpacing:'.08em' }}>ステータス</th>
-                    <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'right', color:'#888', fontSize:11, fontWeight:500, textTransform:'uppercase', letterSpacing:'.08em' }}>売上</th>
-                    <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'right', color:'#888', fontSize:11, fontWeight:500, textTransform:'uppercase', letterSpacing:'.08em' }}>原価</th>
-                    <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'right', color:'#888', fontSize:11, fontWeight:500, textTransform:'uppercase', letterSpacing:'.08em' }}>粗利率</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {siteRanking.length === 0 ? (
-                    <tr><td colSpan="6" style={{ padding:40, textAlign:'center', color:'#555' }}>データがありません</td></tr>
-                  ) : siteRanking.map((s, i) => (
-                    <tr key={i} className="admin-row" style={{ borderBottom:'1px solid rgba(255,255,255,0.08)' }}>
-                      <td style={{ padding: isMobile?'10px 12px':'12px 20px', color:'#888', fontFamily:"'SF Mono', monospace", fontSize:12 }}>{String(i+1).padStart(2,'0')}</td>
-                      <td style={{ padding: isMobile?'10px 12px':'12px 20px', fontWeight:500 }}>{s.name}</td>
-                      <td style={{ padding:'12px 20px' }}>
-                        {s.status === '完了' ? <span style={{ padding:'2px 8px', background:'rgba(0,214,143,0.15)', color:'#00D68F', borderRadius:99, fontSize:11, fontWeight:500 }}>● 完了</span>
-                          : <span style={{ padding:'2px 8px', background:'rgba(59,130,246,0.15)', color:'#3B82F6', borderRadius:99, fontSize:11, fontWeight:500 }}>● {s.status || '着工前・進行中'}</span>}
-                      </td>
-                      <td style={{ padding: isMobile?'10px 12px':'12px 20px', textAlign:'right', fontFamily:"'SF Mono', monospace", fontSize:12 }}>{fmt(s.revenue)}</td>
-                      <td style={{ padding: isMobile?'10px 12px':'12px 20px', textAlign:'right', fontFamily:"'SF Mono', monospace", fontSize:12 }}>{fmt(s.cost)}</td>
-                      <td style={{ padding: isMobile?'10px 12px':'12px 20px', textAlign:'right', fontFamily:"'SF Mono', monospace", fontSize:12, color: s.rate >= 30 ? '#00D68F' : s.rate >= 20 ? '#F5A623' : '#FF4D4D', fontWeight:600 }}>{s.rate.toFixed(1)}%</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              </div>
-            </div>
-          </>
-        )}
-
-        {!loading && adminTab === 'budget' && (
-          <div style={{ padding:40, background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9, textAlign:'center' }}>
-            <div style={{ fontSize:48, marginBottom:16 }}>🎯</div>
-            <div style={{ fontSize:16, fontWeight:600, marginBottom:6 }}>予算・実績機能</div>
-            <div style={{ fontSize:13, color:'#888' }}>現場ごとの予算と実績を管理 - 次回実装予定</div>
-          </div>
-        )}
-
-        {!loading && adminTab === 'analysis' && (
-          <div style={{ padding:40, background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9, textAlign:'center' }}>
-            <div style={{ fontSize:48, marginBottom:16 }}>📈</div>
-            <div style={{ fontSize:16, fontWeight:600, marginBottom:6 }}>分析機能</div>
-            <div style={{ fontSize:13, color:'#888' }}>詳細なグラフ・分析 - 次回実装予定</div>
-          </div>
-        )}
-
-        {!loading && adminTab === 'sales' && <AdminSalesTab isMobile={isMobile} />}
-
-        {!loading && adminTab === 'sites' && (
-          <div style={{ background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9 }}>
-            <div style={{ padding:'16px 20px', borderBottom:'1px solid rgba(255,255,255,0.08)' }}>
-              <div style={{ fontSize:13, fontWeight:600 }}>🏗 現場一覧</div>
-              <div style={{ fontSize:11, color:'#888', marginTop:2 }}>全 {sites.length} 件</div>
-            </div>
-            <div style={{ overflowX:'auto' }}>
-            <table style={{ width:'100%', borderCollapse:'collapse', fontSize:13, minWidth: isMobile ? 600 : 'auto' }}>
-              <thead>
-                <tr style={{ borderBottom:'1px solid rgba(255,255,255,0.08)' }}>
-                  <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'left', color:'#888', fontSize:11, fontWeight:500 }}>現場</th>
-                  <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'left', color:'#888', fontSize:11, fontWeight:500 }}>番号</th>
-                  <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'left', color:'#888', fontSize:11, fontWeight:500 }}>ステータス</th>
-                  <th style={{ padding: isMobile?'8px 12px':'10px 20px', textAlign:'right', color:'#888', fontSize:11, fontWeight:500 }}>受注金額</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sites.map((s, i) => (
-                  <tr key={i} className="admin-row" style={{ borderBottom:'1px solid rgba(255,255,255,0.08)' }}>
-                    <td style={{ padding: isMobile?'10px 12px':'12px 20px', fontWeight:500 }}>{s.name}</td>
-                    <td style={{ padding: isMobile?'10px 12px':'12px 20px', color:'#888', fontFamily:"'SF Mono', monospace", fontSize:12 }}>{s.project_number || '-'}</td>
-                    <td style={{ padding:'12px 20px' }}>
-                      <span style={{ padding:'2px 8px', background:'rgba(59,130,246,0.15)', color:'#3B82F6', borderRadius:99, fontSize:11 }}>{s.status || '着工前・進行中'}</span>
-                    </td>
-                    <td style={{ padding: isMobile?'10px 12px':'12px 20px', textAlign:'right', fontFamily:"'SF Mono', monospace", fontSize:12 }}>{s.contract_amount ? fmt(Number(s.contract_amount)) : '-'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            </div>
-          </div>
-        )}
-
-        {!loading && adminTab === 'master' && (
-          <div style={{ padding:40, background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9, textAlign:'center' }}>
-            <div style={{ fontSize:48, marginBottom:16 }}>🗂</div>
-            <div style={{ fontSize:16, fontWeight:600, marginBottom:6 }}>マスタ管理</div>
-            <div style={{ fontSize:13, color:'#888' }}>勘定科目・処分場・運搬業者のマスタ - 次回実装予定</div>
-          </div>
-        )}
-
-        {!loading && adminTab === 'users' && (
-          <div style={{ padding:40, background:'#0F0F0F', border:'1px solid rgba(255,255,255,0.08)', borderRadius:9, textAlign:'center' }}>
-            <div style={{ fontSize:48, marginBottom:16 }}>👥</div>
-            <div style={{ fontSize:16, fontWeight:600, marginBottom:6 }}>ユーザー管理</div>
-            <div style={{ fontSize:13, color:'#888' }}>アカウント管理・権限設定 - 次回実装予定</div>
-          </div>
-        )}
-
+      <main style={{ marginLeft: isMobile ? 0 : sideW, minHeight: '100vh' }}>
+        {header}
+        <div style={{ padding: isMobile ? 16 : '24px 32px', maxWidth: 1600 }}>
+          {data.loading && <div style={{ textAlign: 'center', padding: 40, color: DASH.sub }}>読み込み中…</div>}
+          {!data.loading && data.error && errorBox(`案件・日報を読み込めませんでした：${data.error}`)}
+          {!admin.loading && admin.error && errorBox(`販管費・月の確定の表を読めませんでした：${admin.error}`, <div style={{ fontSize: 12, color: DASH.sub, marginTop: 4 }}>確定の印と「確定する」ボタンは使えません。売上・粗利は今の計算で出しています。</div>)}
+          {!data.loading && !data.error && menu === 'meeting' && meeting}
+          {!data.loading && !data.error && menu === 'analysis' && analysis}
+          {!data.loading && !data.error && menu === 'sga' && sgaPage}
         </div>
       </main>
     </div>
@@ -10440,7 +10661,6 @@ function ChatPage({ sites, currentUser, selectedSite, onSelectSite, onNavigate }
   const userId = currentUser?.userId || 'unknown';
   const userName = currentUser?.userId === 'face1991' ? '会社代表' 
     : currentUser?.userId === 'ryokuka2005' ? '緑化担当'
-    : currentUser?.userId === 'admin2026' ? '管理者'
     : currentUser?.userId || 'ゲスト';
 
   // メッセージ読み込み
@@ -10854,8 +11074,7 @@ const projectInfoFromRow = (d, siteName) => {
   // 請求の記録。DBが空（null・欄なし）なら、古い欄に金額と請求月の両方があるときだけ「一括」1行として読む（移す前の現場）
   const hasBillingRecords = Array.isArray(d.billing_records);
   const legacyMonth = normalizeInvoiceMonth(d.invoice_month);
-  const billingRecords = hasBillingRecords ? billingRowsFromDb(d.billing_records)
-    : (d.billing_amount != null && legacyMonth ? [{ month: legacyMonth, kind: '一括', amount: String(d.billing_amount), memo: '旧欄から移行' }] : []);
+  const billingRecords = billingRowsOfProjectRow(d);
   const contractType = d.contract_type || resolveContractTypeByClient(d.client || '');
   return normalizeProjectInfo({
     projectId: d.id || '',
@@ -11165,10 +11384,18 @@ export default function LOGIOApp() {
     if (confirm('ログアウトしますか？')) {
       themeSong.stop(); // テーマ曲はログアウトで止める
       if (selectedSite && currentUser) siteLocks.release(selectedSite, currentUser.userId);
+      if (currentUser?.type === 'admin') adminAuth.signOut();
       try { localStorage.removeItem('wac_user'); } catch {}
       setIsLoggedIn(false); setCurrentUser(null); setSelectedSite(''); setSidebarOpen(false); setLockStatus(null);
       window.scrollTo({ top: 0, behavior: 'instant' });
     }
+  };
+  // 管理者のログインが切れたとき（作り直せない・印が外れた）：たずねずにログイン画面へ戻す
+  const handleAdminSessionEnd = () => {
+    adminAuth.signOut();
+    try { localStorage.removeItem('wac_user'); } catch {}
+    setIsLoggedIn(false); setCurrentUser(null);
+    window.scrollTo({ top: 0, behavior: 'instant' });
   };
 
   // ★ リロード
@@ -11550,7 +11777,7 @@ export default function LOGIOApp() {
   if (showSplash) return <SplashScreen ready={splashReady} onFinish={() => setShowSplash(false)} />;
   if (!isLoggedIn) return <LoginPage onLogin={handleLogin} />;
   // ★ 管理者ログイン時は AdminPage を表示
-  if (currentUser?.type === 'admin') return <AdminPage currentUser={currentUser} onLogout={handleLogout} />;
+  if (currentUser?.type === 'admin') return <AdminPage currentUser={currentUser} onLogout={handleLogout} onSessionEnd={handleAdminSessionEnd} />;
 
   // ★ マスコット常駐ロジック（ホーム・日報一覧・分析ページのみ表示）
   const MASCOT_PAGES = ['home', 'list', 'analysis'];

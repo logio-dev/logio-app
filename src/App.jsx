@@ -9892,7 +9892,8 @@ function allocateSiteMoney(rows, pieces) {
   return { byMonth, unassigned };
 }
 
-// 全案件の集計のもと。entries＝案件×請求月の行、wip＝仕掛かり（今日時点）、doneWithoutBilling＝完了なのに請求の記録が無い現場
+// 全案件の集計のもと。entries＝案件×請求月の行、wip＝仕掛かり（今日時点）、doneWithoutBilling＝完了なのに請求の記録が無い現場、
+// sites＝現場ごと（原価の合計＝calcSiteMoney の原価、予想の原価合計、請求が出そろった月＝一括か残金の請求月）
 function buildSalesBook({ projects, reports, aliases, today = new Date() }) {
   const reportsBySite = new Map();
   (reports || []).forEach(r => {
@@ -9901,7 +9902,7 @@ function buildSalesBook({ projects, reports, aliases, today = new Date() }) {
   });
   const aliasMap = new Map((aliases || []).filter(a => a && String(a.client ?? '').trim() && String(a.display_name ?? '').trim()).map(a => [String(a.client).trim(), String(a.display_name).trim()]));
   const clientDisplay = (c) => { const k = String(c ?? '').trim(); return k ? (aliasMap.get(k) || k) : SALES_NONE; };
-  const entries = [], wip = [], doneWithoutBilling = [];
+  const entries = [], wip = [], doneWithoutBilling = [], sites = [];
   (projects || []).filter(d => d && d.site_name).forEach(d => {
     const reps = reportsBySite.get(d.site_name) || [];
     const lastReportDate = reps.map(r => String(r.date || '')).filter(Boolean).sort().pop() || '';
@@ -9916,6 +9917,9 @@ function buildSalesBook({ projects, reports, aliases, today = new Date() }) {
       status: d.status === '完了' ? '完了' : '着工前・進行中', lastReportDate,
     };
     byMonth.forEach((v, month) => entries.push({ ...base, month, revenue: v.revenue, cost: v.cost, grossProfit: v.revenue - v.cost, metal: v.metal, kinds: v.kinds }));
+    const closeRow = rows.find(r => r.kind === '一括') || rows.filter(r => r.kind === '残金').sort((a, b) => a.month.localeCompare(b.month)).pop();
+    const forecast = readForecast(d.forecast);
+    sites.push({ ...base, endDate: d.end_date || '', closeMonth: closeRow ? closeRow.month : '', cost: pieces.reduce((s, p) => s + p.cost, 0), forecastTotal: forecast ? forecast.total : null });
     if (rows.length === 0 && base.status === '完了') {
       doneWithoutBilling.push({ ...base, cost: unassigned.cost, metal: unassigned.metal });
       return;
@@ -9926,7 +9930,23 @@ function buildSalesBook({ projects, reports, aliases, today = new Date() }) {
   });
   wip.sort((a, b) => b.cost - a.cost || a.siteName.localeCompare(b.siteName, 'ja'));
   doneWithoutBilling.sort((a, b) => String(a.projectNumber).localeCompare(String(b.projectNumber)) || a.siteName.localeCompare(b.siteName, 'ja'));
-  return { entries, wip, doneWithoutBilling, asOf: dateTextOf(today) };
+  return { entries, wip, doneWithoutBilling, sites, asOf: dateTextOf(today) };
+}
+
+// 現場分析「予想と実績の差」：その月に請求が出そろった（一括か残金の請求月がその月）完了の現場を、原価の差の率で並べる
+// 差の率と◎○×は、原価分析の「予想と実績」タブと同じ関数（forecastGapPercent・gradeForecastYen。千円に丸めて比べる）
+// 予想（原価メモから入れた予想）が無い現場は除く
+function rankForecastGaps(sites, month) {
+  const done = (sites || []).filter(s => s.status === '完了' && s.closeMonth === month);
+  const ranked = [], without = [];
+  done.forEach(s => {
+    const pct = s.forecastTotal == null ? null : forecastGapPercent(s.forecastTotal, s.cost);
+    if (pct == null) without.push(s);
+    else ranked.push({ ...s, pct, grade: gradeForecastYen(s.forecastTotal, s.cost), gap: Math.round(s.cost) - Math.round(s.forecastTotal) });
+  });
+  ranked.sort((a, b) => b.pct - a.pct || b.gap - a.gap || String(a.projectNumber).localeCompare(String(b.projectNumber)));
+  without.sort((a, b) => String(a.projectNumber).localeCompare(String(b.projectNumber)) || a.siteName.localeCompare(b.siteName, 'ja'));
+  return { ranked, without, doneCount: done.length };
 }
 
 const sumSalesRows = (list) => list.reduce((t, s) => ({
@@ -9960,12 +9980,210 @@ function diffClosingProjects(saved, live) {
   });
   return out.sort((p, q) => Math.abs(q.grossProfit) - Math.abs(p.grossProfit));
 }
-// 販管費（sga_expenses）の1か月ぶん。行が無ければ entered: false（「未入力」。0円とは分ける）
+// ========== 販管費（sga_expenses。管理者の接続だけで読み書き。2026-12 ステップ3） ==========
+// 区分は経営計画シートと同じ3つ。項目はシート（○○年度収支状況の「進捗」シート）のいちばん細かい行で、並びもシートのとおり（2026-12-03 西さん）
+// 合計の行（販管費・人件費・販売費・一般管理費、旅費交通費（西）・（二宮）の小計）は入れない。項目はあとから足せる（allowNewItem）
 const SGA_KUBUN = ['人件費', '販売費', '一般管理費'];
+const SGA_STANDARD = [
+  ['人件費', ['給料', '賞与', '福利厚生費', '退職金']],
+  ['販売費', ['広告宣伝費', '旅費交通費（西）燃料', '旅費交通費（西）ETC', '旅費交通費（西）駐車場', '旅費交通費（西）電車等他',
+    '旅費交通費（二宮）燃料', '旅費交通費（二宮）ETC', '旅費交通費（二宮）駐車場', '旅費交通費（二宮）電車等他', '通信費', '接待交際費', '貸倒損失']],
+  ['一般管理費', ['役員報酬', '水道光熱費', 'リース', '消耗品費', '租税公課', '減価償却費', '賃借料', '駐車場料', '雑費', 'その他']],
+].flatMap(([kubun, items], k) => items.map((item, i) => ({ kubun, item, sortOrder: (k + 1) * 100 + i + 1 })));
+// 項目名の比べ方：空白を除き、半角のかっこは全角にそろえる（「旅費交通費(西) 燃料」も「旅費交通費（西）燃料」として読む）
+const sgaItemKey = (s) => String(s ?? '').replace(/[\s　]+/g, '').replace(/\(/g, '（').replace(/\)/g, '）');
+const SGA_STANDARD_BY_KEY = new Map(SGA_STANDARD.map(s => [sgaItemKey(s.item), s]));
+const compareSgaItems = (a, b) => SGA_KUBUN.indexOf(a.kubun) - SGA_KUBUN.indexOf(b.kubun)
+  || (a.sortOrder ?? 1e9) - (b.sortOrder ?? 1e9) || String(a.item).localeCompare(String(b.item), 'ja');
+// 販管費の1か月ぶん。行が無ければ entered: false（「未入力」。0円とは分ける）
 function summarizeSgaMonth(rows) {
-  const list = (rows || []).map(r => ({ kubun: r.kubun, item: r.item, amount: Number(r.amount) || 0, sortOrder: r.sort_order ?? null }));
+  const list = (rows || []).map(r => ({ kubun: r.kubun, item: r.item, amount: Number(r.amount) || 0, sortOrder: r.sort_order ?? r.sortOrder ?? null })).sort(compareSgaItems);
   const byKubun = Object.fromEntries(SGA_KUBUN.map(k => [k, list.filter(r => r.kubun === k).reduce((s, r) => s + r.amount, 0)]));
   return { entered: list.length > 0, total: list.reduce((s, r) => s + r.amount, 0), byKubun, items: list };
+}
+// 明細の行：旅費交通費（西）・（二宮）は小計の行を付けて、その下に燃料・ETC… を並べる
+function sgaDetailLines(items, kubun) {
+  const list = (items || []).filter(r => r.kubun === kubun);
+  const groupOf = (item) => { const m = /^(旅費交通費（[^）]+）)(.+)$/.exec(String(item)); return m ? { group: m[1], sub: m[2] } : null; };
+  const out = [], done = new Set();
+  list.forEach(r => {
+    const g = groupOf(r.item);
+    if (!g) { out.push({ type: 'item', label: r.item, item: r.item, amount: r.amount }); return; }
+    if (done.has(g.group)) return;
+    done.add(g.group);
+    const members = list.filter(x => groupOf(x.item)?.group === g.group);
+    out.push({ type: 'group', label: g.group, amount: members.reduce((s, x) => s + x.amount, 0) });
+    members.forEach(x => out.push({ type: 'item', label: groupOf(x.item).sub, item: x.item, amount: x.amount, indent: true }));
+  });
+  return out;
+}
+
+// ---------- 販管費の貼り付け（管理者ページ。docs/sga-paste-format.md） ----------
+// 形：{ "version": 1, "type": "sga", "month": "2026-10", "items": [ { "kubun": "人件費", "item": "給料", "amount": 1200000 }, … ] }
+// ・1か月ぶんの全部の項目を書く（0円も 0）。決まった項目が足りないと止まる
+// ・配列で12か月まで。1件でも通らなければ、全部保存しない
+// ・確定した月・まだ来ていない月には入れない。消すことはしない（貼り付けに無い項目はそのまま残す）
+const SGA_PASTE_MAX_MONTHS = 12;
+const SGA_PASTE_KEYS = ['version', 'type', 'month', 'items'];
+const SGA_ROW_KEYS = ['kubun', 'item', 'amount', 'allowNewItem'];
+const sgaRowsSignature = (rows) => (rows || []).map(r => `${r.kubun}|${r.item}|${Number(r.amount) || 0}`).sort().join('\n');
+// rows＝DB の販管費（全部の月）、closings＝月の確定（year_month → 行）、thisMonth＝今月
+function checkSgaPaste(text, { rows, closings, thisMonth }) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return { status: 'empty', message: '' };
+  const fail = (lines) => ({ status: 'error', message: ['通りません（保存しません）', ...lines.map(l => `・${l}`)].join('\n') });
+  let data;
+  try { data = JSON.parse(raw); } catch (e) { return fail([`JSON として読めません（${e.message}）`]); }
+  const list = Array.isArray(data) ? data : [data];
+  if (list.length === 0) return fail(['空の配列です']);
+  if (list.length > SGA_PASTE_MAX_MONTHS) return fail([`一度に貼れるのは${SGA_PASTE_MAX_MONTHS}か月までです（${list.length}か月あります）`]);
+  const all = Array.isArray(rows) ? rows : [];
+  // 決まった項目のほかに、前に足した項目（どの月でも）は名前を知っているものとして通す
+  const known = new Map();
+  all.forEach(r => { const k = `${r.kubun}|${sgaItemKey(r.item)}`; if (!SGA_STANDARD_BY_KEY.has(sgaItemKey(r.item)) && !known.has(k)) known.set(k, { item: r.item, sortOrder: r.sort_order ?? null }); });
+  const maxOrder = Object.fromEntries(SGA_KUBUN.map(k => [k, Math.max(0, ...SGA_STANDARD.filter(s => s.kubun === k).map(s => s.sortOrder), ...all.filter(r => r.kubun === k).map(r => Number(r.sort_order) || 0))]));
+  const errors = [], months = [], seen = new Set(), newOrders = new Map();
+  list.forEach((m, idx) => {
+    const head = list.length > 1 ? `${idx + 1}件目` : '';
+    const e = (msg) => errors.push(head ? `${head}：${msg}` : msg);
+    if (!m || typeof m !== 'object' || Array.isArray(m)) { e('{ } の形で書いてください'); return; }
+    const unknownKeys = Object.keys(m).filter(k => !k.startsWith('_') && !SGA_PASTE_KEYS.includes(k));
+    if (unknownKeys.length) e(`知らないキーがあります：${unknownKeys.join('、')}`);
+    if (m.version !== 1) e('いちばん外側に "version": 1 が要ります');
+    if (m.type !== 'sga') e('"type": "sga" が要ります');
+    const month = String(m.month ?? '').trim();
+    if (!isMonthText(month)) { e(`month「${m.month ?? ''}」：「2026-10」の形で書いてください`); return; }
+    const label = formatInvoiceMonth(month);
+    if (seen.has(month)) { e(`${label}が2回あります`); return; }
+    seen.add(month);
+    if (month > thisMonth) { e(`${label}：まだ来ていない月です`); return; }
+    if (closings.get(month)?.confirmed) { e(`${label}：確定した月です。直すときは、先に「確定を外す」を押してください`); return; }
+    if (!Array.isArray(m.items) || m.items.length === 0) { e(`${label}：items に行がありません`); return; }
+    const current = all.filter(r => r.year_month === month);
+    const curByKey = new Map(current.map(r => [`${r.kubun}|${sgaItemKey(r.item)}`, r]));
+    const out = [], keys = new Set();
+    m.items.forEach((it, j) => {
+      const at = `${label} ${j + 1}行目`;
+      if (!it || typeof it !== 'object' || Array.isArray(it)) { e(`${at}：{ } の形で書いてください`); return; }
+      const unk = Object.keys(it).filter(k => !k.startsWith('_') && !SGA_ROW_KEYS.includes(k));
+      if (unk.length) e(`${at}：知らないキーがあります：${unk.join('、')}`);
+      const kubun = String(it.kubun ?? '').trim();
+      if (!SGA_KUBUN.includes(kubun)) { e(`${at}：kubun「${it.kubun ?? ''}」：人件費・販売費・一般管理費 のどれかにしてください`); return; }
+      const key = sgaItemKey(it.item);
+      if (!key) { e(`${at}：item（項目）が空です`); return; }
+      const std = SGA_STANDARD_BY_KEY.get(key);
+      if (std && std.kubun !== kubun) { e(`${at}：「${std.item}」は${std.kubun}の項目です`); return; }
+      const old = known.get(`${kubun}|${key}`);
+      if (!std && !old && it.allowNewItem !== true) { e(`${at}：「${String(it.item).trim()}」は決まった項目にありません（新しい項目なら、その行に "allowNewItem": true を書いてください）`); return; }
+      if (typeof it.amount !== 'number' || !Number.isInteger(it.amount)) { e(`${at}：amount（金額）は円の整数で書いてください（0円のときも 0）`); return; }
+      const k = `${kubun}|${key}`;
+      const cur = curByKey.get(k);
+      const item = cur ? cur.item : std ? std.item : old ? old.item : String(it.item).trim().replace(/[\s　]+/g, ' ');
+      if (keys.has(k)) { e(`${at}：「${item}」が2回あります`); return; }
+      keys.add(k);
+      const isNewItem = !std && !old;
+      // 新しい項目は、その区分のいちばん後ろに並べる（2か月に同じ新しい項目があれば同じ並び番号）
+      if (isNewItem && !newOrders.has(k)) newOrders.set(k, (maxOrder[kubun] += 1));
+      const sortOrder = cur?.sort_order ?? (std ? std.sortOrder : old ? old.sortOrder : newOrders.get(k));
+      out.push({ kubun, item, amount: it.amount, sortOrder, isNewItem, current: cur ? Number(cur.amount) || 0 : null });
+    });
+    const missing = SGA_STANDARD.filter(s => !keys.has(`${s.kubun}|${sgaItemKey(s.item)}`));
+    if (missing.length) e(`${label}：決まった項目が足りません（0円の項目も 0 と書いてください）：${missing.map(s => s.item).join('、')}`);
+    const kept = current.filter(r => !keys.has(`${r.kubun}|${sgaItemKey(r.item)}`));
+    const changes = out.filter(r => r.current === null || r.current !== r.amount);
+    const before = current.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    const after = out.reduce((s, r) => s + r.amount, 0) + kept.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    months.push({ month, label, rows: out, changes, kept, isNew: current.length === 0, before, after, signature: sgaRowsSignature(current) });
+  });
+  if (errors.length) return fail(errors);
+  months.sort((a, b) => a.month.localeCompare(b.month));
+  const changed = months.some(m => m.changes.length > 0);
+  const lines = [changed ? '読み込めました。「保存する」を押すと、次のとおり入れます。' : '読み込めました。今入っている数字と同じなので、変わるものはありません。'];
+  months.forEach(m => {
+    const by = SGA_KUBUN.map(k => `${k} ${salesYen(m.rows.filter(r => r.kubun === k).reduce((s, r) => s + r.amount, 0) + m.kept.filter(r => r.kubun === k).reduce((s, r) => s + (Number(r.amount) || 0), 0))}`).join(' ／ ');
+    if (m.isNew) lines.push(`${m.label}：新しく入れる（${m.rows.length}項目）　合計 ${salesYen(m.after)}`);
+    else if (m.changes.length === 0) lines.push(`${m.label}：変わる項目はありません（合計 ${salesYen(m.after)}）`);
+    else lines.push(`${m.label}：直す（変わる ${m.changes.length}項目）　合計 ${salesYen(m.before)} → ${salesYen(m.after)}（${m.after - m.before >= 0 ? '+' : ''}${salesYen(m.after - m.before)}）`);
+    lines.push(`　　${by}`);
+    if (!m.isNew) m.changes.forEach(r => lines.push(`　　・${r.item}（${r.kubun}） ${r.current === null ? '新しく' : salesYen(r.current) + ' →'} ${salesYen(r.amount)}`));
+    m.rows.filter(r => r.isNewItem).forEach(r => lines.push(`　　・新しい項目：${r.item}（${r.kubun}）`));
+    if (m.kept.length) lines.push(`　　・貼り付けに無いので、そのまま残す項目：${m.kept.map(r => r.item).join('、')}`);
+  });
+  return { status: 'ok', message: lines.join('\n'), months, changed };
+}
+
+// 確かめた中身を保存する（月ごとに1回。保存の直前にもう一度読み、確かめた後に変わっていたら止める）
+async function saveSgaPlan(plan, { user }) {
+  const done = [], failed = [], skipped = [];
+  const targets = plan.months.filter(m => m.changes.length > 0);
+  for (let i = 0; i < targets.length; i++) {
+    const m = targets[i];
+    try {
+      const [nowRows, closing] = await Promise.all([
+        adminRest('sga_expenses', { query: `select=kubun,item,amount&year_month=eq.${m.month}` }),
+        adminRest('monthly_closings', { query: `select=confirmed&year_month=eq.${m.month}` }),
+      ]);
+      if (Array.isArray(closing) && closing[0]?.confirmed) throw new Error('確定した月になっています（保存していません）');
+      if (sgaRowsSignature(nowRows) !== m.signature) throw new Error('確かめた後に、この月の販管費が変わりました（保存していません。貼り直してください）');
+      const stamp = new Date().toISOString();
+      const body = m.changes.map(r => ({ year_month: m.month, kubun: r.kubun, item: r.item, amount: r.amount, sort_order: r.sortOrder, updated_at: stamp, updated_by: user || '' }));
+      const saved = await adminRest('sga_expenses', { method: 'POST', query: 'on_conflict=year_month,kubun,item', prefer: 'resolution=merge-duplicates,return=representation', body });
+      if (!Array.isArray(saved) || saved.length !== body.length) throw new Error('保存できませんでした（管理者の印を確かめてください）');
+      done.push(m);
+    } catch (e) {
+      failed.push({ m, message: e instanceof AdminAuthError ? '管理者のログインが切れています。ログインし直してから、貼り直してください' : (e?.message || String(e)) });
+      skipped.push(...targets.slice(i + 1));
+      break;
+    }
+  }
+  if (failed.length === 0) {
+    return { status: 'saved', message: [`保存しました（${done.length}か月）`, ...done.map(m => `・${m.label}：${m.changes.length}項目　合計 ${salesYen(m.after)}`)].join('\n') };
+  }
+  return {
+    status: done.length ? 'partial' : 'error',
+    message: [
+      done.length ? `途中で止まりました。保存できたもの ${done.length}か月・できなかったもの ${failed.length}か月` : '保存できませんでした',
+      ...(done.length ? ['保存できたもの', ...done.map(m => `・${m.label}`)] : []),
+      '保存できなかったもの', ...failed.map(f => `・${f.m.label}：${f.message}`),
+      ...(skipped.length ? ['前の月で止まったため保存していません', ...skipped.map(m => `・${m.label}`)] : []),
+    ].join('\n'),
+  };
+}
+
+// 販管費の書き出し。{ "type": "sga", "month": "2026-10" }（その月。貼り戻せる形）／{ "type": "sga-months" }（入っている月の一覧）
+async function exportSga(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return { status: 'error', message: '条件を書いてください（例 { "type": "sga", "month": "2026-10" }）', json: '' };
+  let q;
+  try { q = JSON.parse(raw); } catch (e) { return { status: 'error', message: `条件を JSON として読めません（${e.message}）`, json: '' }; }
+  if (!q || typeof q !== 'object' || Array.isArray(q)) return { status: 'error', message: '条件は { } の形で書いてください', json: '' };
+  if (q.type === 'sga') {
+    const month = String(q.month ?? '').trim();
+    if (!isMonthText(month)) return { status: 'error', message: `month「${q.month ?? ''}」：「2026-10」の形で書いてください`, json: '' };
+    const [rows, closing] = await Promise.all([
+      adminRest('sga_expenses', { query: `select=kubun,item,amount,sort_order,updated_at&year_month=eq.${month}` }),
+      adminRest('monthly_closings', { query: `select=confirmed&year_month=eq.${month}` }),
+    ]);
+    const sum = summarizeSgaMonth(rows);
+    const out = {
+      version: 1, type: 'sga', month,
+      items: sum.items.map(r => ({ kubun: r.kubun, item: r.item, amount: r.amount })),
+      _ref: { entered: sum.entered, total: sum.total, byKubun: sum.byKubun, confirmed: !!(Array.isArray(closing) && closing[0]?.confirmed), updatedAt: (rows || []).map(r => r.updated_at || '').sort().pop() || null },
+    };
+    return { status: 'ok', message: sum.entered ? `${formatInvoiceMonth(month)}：${sum.items.length}項目・合計 ${salesYen(sum.total)}` : `${formatInvoiceMonth(month)}：未入力（items は空です）`, json: JSON.stringify(out, null, 2) };
+  }
+  if (q.type === 'sga-months') {
+    const [rows, closings] = await Promise.all([
+      loadAllAdminRows('sga_expenses', 'year_month,amount', 'year_month.asc'),
+      loadAllAdminRows('monthly_closings', 'year_month,confirmed', 'year_month.asc'),
+    ]);
+    const map = new Map();
+    rows.forEach(r => { const t = map.get(r.year_month) || { month: r.year_month, items: 0, total: 0 }; t.items += 1; t.total += Number(r.amount) || 0; map.set(r.year_month, t); });
+    const conf = new Map(closings.map(c => [c.year_month, !!c.confirmed]));
+    const months = [...map.values()].sort((a, b) => a.month.localeCompare(b.month)).map(m => ({ ...m, confirmed: conf.get(m.month) || false }));
+    return { status: 'ok', message: `販管費の入っている月：${months.length}か月`, json: JSON.stringify({ version: 1, type: 'sga-months', months }, null, 2) };
+  }
+  return { status: 'error', message: `type「${q.type ?? ''}」："sga"・"sga-months" のどちらかにしてください`, json: '' };
 }
 // 表をコピーして Excel に貼れる形（タブ区切り）にする
 const toTsv = (rows) => rows.map(r => r.map(v => String(v ?? '').replace(/[\t\r\n]+/g, ' ')).join('\t')).join('\n');
@@ -10021,7 +10239,8 @@ function DashKpiCard({ id, label, value, color, ytd, mom, yoy, confirmed, closin
         <span style={{ fontSize: isMobile ? 14 : 18, fontWeight: 800, color: DASH.text }}>{label}</span>
         <DashBadge confirmed={confirmed} closing={closing} />
       </div>
-      <div data-value style={{ fontSize: isMobile ? 'clamp(18px, 5.4vw, 30px)' : 'clamp(24px, 2.35vw, 48px)', fontWeight: 800, color, letterSpacing: '-0.01em', fontVariantNumeric: 'tabular-nums', lineHeight: 1.15, whiteSpace: 'nowrap' }}>{value}</div>
+      {/* 11字以上（−¥1,234,567 や ¥12,345,678）は少し小さくして、カードからはみ出さないようにする */}
+      <div data-value style={{ fontSize: String(value).length > 10 ? (isMobile ? 'clamp(16px, 4.6vw, 26px)' : 'clamp(22px, 1.95vw, 42px)') : (isMobile ? 'clamp(18px, 5.4vw, 30px)' : 'clamp(24px, 2.35vw, 48px)'), fontWeight: 800, color, letterSpacing: '-0.01em', fontVariantNumeric: 'tabular-nums', lineHeight: 1.15, whiteSpace: 'nowrap' }}>{value}</div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: isMobile ? '2px 10px' : '4px 16px', fontSize: isMobile ? 12 : 15, color: DASH.sub, fontVariantNumeric: 'tabular-nums' }}>
         <span data-ytd>年累計 <b style={{ color: DASH.text }}>{ytd}</b></span>
         <span data-mom>前月比 <b style={{ color: DASH.text }}>{mom}</b></span>
@@ -10031,12 +10250,13 @@ function DashKpiCard({ id, label, value, color, ytd, mom, yoy, confirmed, closin
   );
 }
 
-// 月次推移：売上（黄色）と粗利（オレンジ）の棒グラフ（1〜12月）。ライブラリは使わず SVG で描く
-function DashTrendChart({ year, months, selected, isMobile }) {
+// 月次推移の棒グラフ（1〜12月）。ライブラリは使わず SVG で描く
+// bars＝[{ key, color, label, show(m) }]（月ごとに2本まで）、line＝{ key, color, label, show(m) }（あれば棒に重ねる。無い月で線を切る）
+function DashBarLineChart({ id, ariaLabel, months, selected, bars, line, isMobile }) {
   // スマホは狭い幅で描いて、字が小さくなりすぎないようにする
   const W = isMobile ? 360 : 720, H = isMobile ? 230 : 300;
   const padL = isMobile ? 44 : 64, padR = isMobile ? 4 : 8, padT = isMobile ? 20 : 28, padB = isMobile ? 26 : 34;
-  const vals = months.flatMap(m => [m.revenue, m.grossProfit]);
+  const vals = months.flatMap(m => [...bars.filter(b => b.show(m)).map(b => m[b.key]), ...(line && line.show(m) ? [m[line.key]] : [])]);
   const rawMax = Math.max(0, ...vals), min = Math.min(0, ...vals);
   const stepRaw = Math.max(rawMax - min, 1) / 4;
   const mag = Math.pow(10, Math.floor(Math.log10(stepRaw)));
@@ -10047,11 +10267,19 @@ function DashTrendChart({ year, months, selected, isMobile }) {
   const y = (v) => padT + (max - v) / span * (H - padT - padB);
   const groupW = (W - padL - padR) / 12;
   const barW = groupW * 0.32;
-  const man = (v) => (v === 0 ? '0' : `${Math.round(v / 10000).toLocaleString()}万`);
+  const man = (v) => (v === 0 ? '0' : `${v < 0 ? '−' : ''}${Math.round(Math.abs(v) / 10000).toLocaleString()}万`);
   const ticks = []; for (let v = low; v <= max + 1; v += step) ticks.push(v);
   const fs = isMobile ? 11 : 14;
+  const cx = (i) => padL + i * groupW + groupW / 2;
+  // 線：続いている月どうしだけをつなぐ
+  const segments = [];
+  if (line) {
+    let cur = [];
+    months.forEach((m, i) => { if (line.show(m)) cur.push([cx(i), y(m[line.key])]); else { if (cur.length) segments.push(cur); cur = []; } });
+    if (cur.length) segments.push(cur);
+  }
   return (
-    <svg id="dash-trend-chart" viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }} role="img" aria-label={`${year}年の月ごとの売上と粗利`}>
+    <svg id={id} viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }} role="img" aria-label={ariaLabel}>
       {ticks.map(v => (
         <g key={v}>
           <line x1={padL} x2={W - padR} y1={y(v)} y2={y(v)} stroke={v === 0 ? 'rgba(241,245,251,0.35)' : 'rgba(148,178,220,0.13)'} />
@@ -10061,20 +10289,59 @@ function DashTrendChart({ year, months, selected, isMobile }) {
       {months.map((m, i) => {
         const x0 = padL + i * groupW + groupW * 0.15;
         const isSel = m.key === selected;
-        const bar = (v, x, color, label) => (
-          <rect x={x} y={Math.min(y(v), y(0))} width={barW} height={Math.max(Math.abs(y(v) - y(0)), v !== 0 ? 1.5 : 0)} fill={color} rx="2" opacity={selected && !isSel ? 0.78 : 1}>
-            <title>{`${i + 1}月 ${label} ${salesYen(v)}${m.confirmed ? '（確定）' : ''}`}</title>
-          </rect>
-        );
         return (
           <g key={m.key} data-month={m.key}>
             {isSel && <rect x={padL + i * groupW + 2} y={padT - 22} width={groupW - 4} height={H - padT - padB + 22} fill="rgba(248,181,0,0.08)" rx="6" />}
-            {m.count > 0 && bar(m.revenue, x0, DASH.yellow, '売上')}
-            {m.count > 0 && bar(m.grossProfit, x0 + barW + groupW * 0.06, DASH.orange, '粗利')}
-            <text x={padL + i * groupW + groupW / 2} y={H - (isMobile ? 8 : 10)} textAnchor="middle" fontSize={fs} fontWeight={isSel ? 800 : 500} fill={isSel ? DASH.text : DASH.sub}>{i + 1}{isMobile ? '' : '月'}</text>
+            {bars.map((b, k) => b.show(m) && (
+              <rect key={b.key} data-bar={b.key} x={x0 + k * (barW + groupW * 0.06)} y={Math.min(y(m[b.key]), y(0))} width={barW} height={Math.max(Math.abs(y(m[b.key]) - y(0)), m[b.key] !== 0 ? 1.5 : 0)} fill={b.color} rx="2" opacity={selected && !isSel ? 0.78 : 1}>
+                <title>{`${i + 1}月 ${b.label} ${salesYen(m[b.key])}${m.confirmed ? '（確定）' : ''}`}</title>
+              </rect>
+            ))}
+            <text x={cx(i)} y={H - (isMobile ? 8 : 10)} textAnchor="middle" fontSize={fs} fontWeight={isSel ? 800 : 500} fill={isSel ? DASH.text : DASH.sub}>{i + 1}{isMobile ? '' : '月'}</text>
           </g>
         );
       })}
+      {line && segments.map((seg, k) => <polyline key={k} points={seg.map(p => p.join(',')).join(' ')} fill="none" stroke={line.color} strokeWidth={isMobile ? 2.5 : 3} strokeLinejoin="round" strokeLinecap="round" />)}
+      {line && months.map((m, i) => line.show(m) && (
+        <circle key={m.key} data-point={m.key} cx={cx(i)} cy={y(m[line.key])} r={m.key === selected ? (isMobile ? 5 : 6) : (isMobile ? 3.5 : 4.5)} fill={line.color} stroke={DASH.card} strokeWidth="2">
+          <title>{`${i + 1}月 ${line.label} ${salesYen(m[line.key])}${m.confirmed ? '（確定）' : ''}`}</title>
+        </circle>
+      ))}
+    </svg>
+  );
+}
+
+// 会議用の月次推移：売上（黄色）と粗利（オレンジ）の棒
+function DashTrendChart({ year, months, selected, isMobile }) {
+  return (
+    <DashBarLineChart id="dash-trend-chart" ariaLabel={`${year}年の月ごとの売上と粗利`} months={months} selected={selected} isMobile={isMobile}
+      bars={[{ key: 'revenue', color: DASH.yellow, label: '売上', show: m => m.count > 0 }, { key: 'grossProfit', color: DASH.orange, label: '粗利', show: m => m.count > 0 }]} />
+  );
+}
+
+// 販管費の内訳の円グラフ（ドーナツ）。0円以下の区分は描かない
+function DashDonut({ parts, size = 200, centerLabel, centerValue }) {
+  const r = size / 2 - 16, c = 2 * Math.PI * r;
+  const total = parts.reduce((s, p) => s + Math.max(0, p.value), 0);
+  let acc = 0;
+  return (
+    <svg id="sga-pie" width="100%" viewBox={`0 0 ${size} ${size}`} style={{ maxWidth: size, display: 'block' }} role="img" aria-label="販管費の内訳">
+      <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="rgba(148,178,220,0.12)" strokeWidth="26" />
+      {total > 0 && parts.map(p => {
+        const v = Math.max(0, p.value);
+        if (v <= 0) return null;
+        const len = v / total * c;
+        const el = (
+          <circle key={p.label} data-part={p.label} cx={size / 2} cy={size / 2} r={r} fill="none" stroke={p.color} strokeWidth="26"
+            strokeDasharray={`${len} ${c - len}`} strokeDashoffset={-acc} transform={`rotate(-90 ${size / 2} ${size / 2})`}>
+            <title>{`${p.label} ${salesYen(p.value)}（${(v / total * 100).toFixed(1)}%）`}</title>
+          </circle>
+        );
+        acc += len;
+        return el;
+      })}
+      <text x="50%" y={size / 2 - 10} textAnchor="middle" fontSize="14" fill={DASH.sub}>{centerLabel}</text>
+      <text x="50%" y={size / 2 + 16} textAnchor="middle" fontSize="20" fontWeight="800" fill={DASH.text}>{centerValue}</text>
     </svg>
   );
 }
@@ -10126,6 +10393,238 @@ function DashClientChart({ clients, isMobile }) {
   );
 }
 
+// 管理者ページの入力欄（紺の背景）
+const dashInput = { padding: '7px 10px', background: DASH.inner, color: DASH.text, border: `1px solid ${DASH.line}`, borderRadius: 8, fontSize: 14, fontFamily: 'inherit', minWidth: 0 };
+const dashResultColor = (status) => (status === 'error' || status === 'partial' ? DASH.orange : status === 'ok' || status === 'saved' ? DASH.text : DASH.sub);
+
+// 販管費の貼り付け・書き出し（管理者ページの「販管費・営業利益」のいちばん下。docs/sga-paste-format.md）
+// alert・confirm は使わない（結果はすべて結果の欄に文字で出す）
+function SgaPastePanel({ rows, closingMap, thisMonth, user, adminReady, onSaved }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState('');
+  const [check, setCheck] = useState({ status: 'empty', message: '' });
+  const [saving, setSaving] = useState(false);
+  const [saveResult, setSaveResult] = useState(null);
+  const [req, setReq] = useState('');
+  const [exp, setExp] = useState({ status: 'empty', message: '', json: '' });
+  const [expCopied, setExpCopied] = useState('');
+  useEffect(() => {
+    if (!text.trim()) { setCheck({ status: 'empty', message: '' }); return undefined; }
+    setCheck({ status: 'checking', message: '確かめています…' });
+    const t = setTimeout(() => setCheck(checkSgaPaste(text, { rows, closings: closingMap, thisMonth })), 400);
+    return () => clearTimeout(t);
+  }, [text, rows, closingMap, thisMonth]);
+
+  const save = async () => {
+    if (saving || !adminReady || check.status !== 'ok' || !check.changed) return;
+    setSaving(true);
+    try {
+      // 保存の直前に、DB の今の中身でもう一度確かめる
+      const [fresh, closings] = await Promise.all([
+        loadAllAdminRows('sga_expenses', 'year_month,kubun,item,amount,sort_order', 'year_month.asc'),
+        loadAllAdminRows('monthly_closings', 'year_month,confirmed', 'year_month.asc'),
+      ]);
+      const plan = checkSgaPaste(text, { rows: fresh, closings: new Map(closings.map(c => [c.year_month, c])), thisMonth });
+      if (plan.status !== 'ok') { setSaveResult({ status: 'error', message: `保存の直前に確かめ直したら、通りませんでした\n${plan.message}` }); return; }
+      if (!plan.changed) { setSaveResult({ status: 'error', message: '保存の直前に確かめ直したら、変わるものがありませんでした（保存していません）' }); return; }
+      // 確かめた後に、ほかの画面で販管費が保存されていたら、確かめ直した結果を見せて止める（もう一度押せば保存する）
+      const sigs = (p) => p.months.map(m => `${m.month}:${m.signature}`).join('|');
+      if (sigs(plan) !== sigs(check)) {
+        setCheck({ ...plan, message: `⚠ 確かめた後に、販管費が変わりました（ほかの画面で保存されたなど）。下の結果を見て、よければもう一度「保存する」を押してください（まだ保存していません）\n${plan.message}` });
+        return;
+      }
+      const r = await saveSgaPlan(plan, { user });
+      setSaveResult(r);
+      setText('');
+      onSaved?.();
+    } catch (e) {
+      setSaveResult({ status: 'error', message: e instanceof AdminAuthError ? '管理者のログインが切れています。ログインし直してから、貼り直してください（保存していません）' : `保存できませんでした：${e?.message || e}` });
+    } finally { setSaving(false); }
+  };
+  const runExport = async () => {
+    setExp({ status: 'checking', message: '書き出しています…', json: '' });
+    try { setExp(await exportSga(req)); }
+    catch (e) { setExp({ status: 'error', message: e instanceof AdminAuthError ? '管理者のログインが切れています。ログインし直してください' : `書き出せませんでした：${e?.message || e}`, json: '' }); }
+  };
+
+  const shown = saving ? { status: 'saving', message: '保存しています…' } : saveResult || check;
+  const canSave = adminReady && !saving && !saveResult && check.status === 'ok' && check.changed;
+  const box = { marginTop: 10, padding: '10px 12px', borderRadius: 8, background: DASH.inner, border: `1px solid ${DASH.line}`, fontSize: 13, lineHeight: 1.7, whiteSpace: 'pre-wrap', wordBreak: 'break-word', minHeight: 22 };
+  return (
+    <div style={{ ...dashCard(false), marginBottom: 18 }}>
+      <button id="sga-paste-toggle" onClick={() => setOpen(v => !v)} style={{ width: '100%', display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', background: 'transparent', border: 'none', color: DASH.text, cursor: 'pointer', padding: 0, fontFamily: 'inherit', textAlign: 'left' }}>
+        <span style={{ fontSize: 17, fontWeight: 800 }}>{open ? '▼' : '▶'} 販管費の貼り付け・書き出し（管理用）</span>
+        <span style={{ fontSize: 12, color: DASH.sub }}>経営計画シートの数字を、月に1回まとめて入れる所</span>
+      </button>
+      {open && (
+        <div id="sga-paste-fields" style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 18 }}>
+          {!adminReady && <div style={{ color: DASH.orange, fontSize: 13 }}>管理者の接続ができていないので、使えません。</div>}
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 800, marginBottom: 6 }}>貼り付け（1か月ぶんの全部の項目。12か月まで）</div>
+            <textarea id="sga-paste-json" data-paste-version="1" value={text} disabled={!adminReady || saving}
+              onChange={e => { setText(e.target.value); setSaveResult(null); }}
+              placeholder={'{ "version": 1, "type": "sga", "month": "2026-10", "items": [ { "kubun": "人件費", "item": "給料", "amount": 0 }, … ] }'}
+              style={{ ...dashInput, width: '100%', minHeight: 140, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12, boxSizing: 'border-box' }} />
+            <div id="sga-paste-result" data-status={shown.status} style={{ ...box, color: dashResultColor(shown.status) }}>{shown.message || '（ここに確かめた結果が出ます）'}</div>
+            <button id="sga-paste-save" onClick={save} disabled={!canSave} style={{ ...dashButton(canSave), marginTop: 10 }}>保存する</button>
+          </div>
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 800, marginBottom: 6 }}>書き出し</div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <input id="sga-export-request" data-paste-version="1" value={req} onChange={e => setReq(e.target.value)} disabled={!adminReady}
+                placeholder='{ "type": "sga", "month": "2026-10" }' style={{ ...dashInput, flex: '1 1 260px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }} />
+              <button id="sga-export-run" onClick={runExport} disabled={!adminReady || exp.status === 'checking'} style={dashButton(adminReady && exp.status !== 'checking')}>書き出す</button>
+              <button id="sga-export-copy" disabled={!exp.json} onClick={async () => { const ok = await copyTextToClipboard(exp.json); setExpCopied(ok ? 'ok' : 'ng'); setTimeout(() => setExpCopied(''), 2500); }} style={dashButton(!!exp.json)}>
+                {expCopied === 'ok' ? 'コピーしました' : expCopied === 'ng' ? 'コピーできませんでした' : 'コピー'}
+              </button>
+            </div>
+            <div id="sga-export-result" data-status={exp.status} style={{ ...box, color: dashResultColor(exp.status) }}>{exp.message || '（条件を入れて「書き出す」を押します）'}</div>
+            <textarea id="sga-export-json" readOnly value={exp.json} style={{ ...dashInput, width: '100%', minHeight: exp.json ? 160 : 60, marginTop: 8, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12, boxSizing: 'border-box' }} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// 販管費を手で直す（選んだ月。決まった項目は消さない。足した項目は消せる。確定した月・まだ来ていない月は直せない）
+function SgaEditPanel({ month, rows, closingMap, thisMonth, user, adminReady, onSaved, isMobile }) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState({});
+  const [added, setAdded] = useState([]);
+  const [newRow, setNewRow] = useState({ kubun: '一般管理費', item: '', amount: '' });
+  const [msg, setMsg] = useState({ status: '', text: '' });
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { setDraft({}); setAdded([]); setMsg({ status: '', text: '' }); }, [month]);
+  const monthRows = (rows || []).filter(r => r.year_month === month);
+  const curByKey = new Map(monthRows.map(r => [`${r.kubun}|${sgaItemKey(r.item)}`, r]));
+  const lines = [
+    ...SGA_STANDARD.map(s => ({ kubun: s.kubun, item: curByKey.get(`${s.kubun}|${sgaItemKey(s.item)}`)?.item || s.item, sortOrder: s.sortOrder, standard: true })),
+    ...monthRows.filter(r => !SGA_STANDARD_BY_KEY.has(sgaItemKey(r.item))).map(r => ({ kubun: r.kubun, item: r.item, sortOrder: r.sort_order ?? null, standard: false })),
+  ].sort(compareSgaItems);
+  const keyOf = (l) => `${l.kubun}|${sgaItemKey(l.item)}`;
+  const valueOf = (l) => draft[keyOf(l)] ?? (curByKey.has(keyOf(l)) ? String(Number(curByKey.get(keyOf(l)).amount) || 0) : '');
+  const confirmed = !!closingMap.get(month)?.confirmed;
+  const blocked = !adminReady ? '管理者の接続ができていないので、直せません。' : confirmed ? 'この月は確定しています。直すときは、先に上の「確定を外す」を押してください。' : month > thisMonth ? 'まだ来ていない月です。' : '';
+  const parseAmount = (v) => { const t = String(v ?? '').replace(/[,，¥￥円\s]/g, '').replace(/^[−ー－]/, '-'); return t === '' ? 0 : /^-?\d+$/.test(t) ? Number(t) : NaN; };
+
+  const save = async () => {
+    if (busy || blocked) return;
+    const items = [...lines.map(l => ({ kubun: l.kubun, item: l.item, amount: parseAmount(valueOf(l)) })), ...added.map(a => ({ kubun: a.kubun, item: a.item, amount: parseAmount(a.amount), allowNewItem: true }))];
+    const bad = items.filter(i => !Number.isFinite(i.amount));
+    if (bad.length) { setMsg({ status: 'error', text: `金額を円の整数で入れてください：${bad.map(i => i.item).join('、')}` }); return; }
+    setBusy(true);
+    try {
+      const [fresh, closings] = await Promise.all([
+        loadAllAdminRows('sga_expenses', 'year_month,kubun,item,amount,sort_order', 'year_month.asc'),
+        loadAllAdminRows('monthly_closings', 'year_month,confirmed', 'year_month.asc'),
+      ]);
+      const plan = checkSgaPaste(JSON.stringify({ version: 1, type: 'sga', month, items }), { rows: fresh, closings: new Map(closings.map(c => [c.year_month, c])), thisMonth });
+      if (plan.status !== 'ok') { setMsg({ status: 'error', text: plan.message }); return; }
+      if (!plan.changed) { setMsg({ status: 'ok', text: '変わる項目はありません（保存していません）' }); return; }
+      if (!window.confirm(`${plan.message}\n\nこのとおり保存しますか？`)) return;
+      const r = await saveSgaPlan(plan, { user });
+      setMsg({ status: r.status, text: r.message });
+      if (r.status === 'saved') { setDraft({}); setAdded([]); }
+      onSaved?.();
+    } catch (e) {
+      setMsg({ status: 'error', text: e instanceof AdminAuthError ? '管理者のログインが切れています。ログインし直してください（保存していません）' : `保存できませんでした：${e?.message || e}` });
+    } finally { setBusy(false); }
+  };
+  const removeRows = async (query, question) => {
+    if (busy || blocked || !window.confirm(question)) return;
+    setBusy(true);
+    try {
+      // 消す直前に、DB の月の確定を読み直す（窓を出している間に、ほかの画面で確定されたときは消さない。貼り付けの保存と同じ守り方）
+      const closing = await adminRest('monthly_closings', { query: `select=confirmed&year_month=eq.${month}` });
+      if (!Array.isArray(closing)) throw new Error('月の確定を読めませんでした（消していません）');
+      if (closing[0]?.confirmed) {
+        setMsg({ status: 'error', text: `${formatInvoiceMonth(month)}は確定した月になっています（ほかの画面で確定されたなど）。消していません。\n直すときは、先に上の「確定を外す」を押してください。` });
+        onSaved?.();
+        return;
+      }
+      const removed = await adminRest('sga_expenses', { method: 'DELETE', query, prefer: 'return=representation' });
+      if (!Array.isArray(removed) || removed.length === 0) throw new Error('消せませんでした（もう消えているか、管理者の印がありません）');
+      setMsg({ status: 'saved', text: `消しました（${removed.length}項目）` });
+      setDraft({});
+      onSaved?.();
+    } catch (e) {
+      setMsg({ status: 'error', text: e instanceof AdminAuthError ? '管理者のログインが切れています。ログインし直してください' : `消せませんでした：${e?.message || e}` });
+    } finally { setBusy(false); }
+  };
+  const addRow = () => {
+    const item = String(newRow.item).trim();
+    if (!item) { setMsg({ status: 'error', text: '足す項目の名前を入れてください' }); return; }
+    const key = `${newRow.kubun}|${sgaItemKey(item)}`;
+    if (SGA_STANDARD_BY_KEY.has(sgaItemKey(item)) || lines.some(l => keyOf(l) === key) || added.some(a => `${a.kubun}|${sgaItemKey(a.item)}` === key)) { setMsg({ status: 'error', text: `「${item}」はもうあります` }); return; }
+    setAdded(a => [...a, { kubun: newRow.kubun, item, amount: newRow.amount }]);
+    setNewRow(r => ({ ...r, item: '', amount: '' }));
+    setMsg({ status: '', text: '' });
+  };
+
+  return (
+    <div style={{ marginTop: 14 }}>
+      <button id="sga-edit-toggle" onClick={() => setOpen(v => !v)} style={{ ...dashButton(true), padding: '6px 12px', fontSize: 13 }}>{open ? '手で直すのをやめる' : 'この月の販管費を手で直す'}</button>
+      {open && (
+        <div id="sga-edit" style={{ marginTop: 12 }}>
+          {blocked
+            ? <div style={{ color: DASH.orange, fontSize: 13 }}>{blocked}</div>
+            : <div style={{ fontSize: 12, color: DASH.sub, marginBottom: 8, lineHeight: 1.6 }}>{monthRows.length === 0 ? '未入力の月です。空の欄は 0円として、全部の項目を入れます。' : '空にした欄は 0円になります。'}マイナスも入れられます。</div>}
+          {!blocked && (
+            <>
+              <div style={{ overflowX: 'auto' }}>
+                <table id="sga-edit-table" style={{ borderCollapse: 'collapse', width: '100%', minWidth: isMobile ? 0 : 420, color: DASH.text }}>
+                  <tbody>
+                    {lines.map((l, i) => (
+                      <React.Fragment key={keyOf(l)}>
+                      {(i === 0 || lines[i - 1].kubun !== l.kubun) && (
+                        <tr><td colSpan={3} style={{ ...dashTd, ...dashLeft, fontWeight: 800, color: DASH.sub, fontSize: 12, paddingTop: 12 }}>{l.kubun}</td></tr>
+                      )}
+                      <tr data-sga-edit={l.item}>
+                        <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal', paddingLeft: 16 }}>{l.item}</td>
+                        <td style={dashTd}>
+                          <input data-sga-input={l.item} inputMode="numeric" value={valueOf(l)} placeholder="0" onChange={e => setDraft(d => ({ ...d, [keyOf(l)]: e.target.value }))}
+                            style={{ ...dashInput, width: isMobile ? 112 : 130, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }} />
+                        </td>
+                        <td style={{ ...dashTd, width: 1 }}>
+                          {!l.standard && <button onClick={() => removeRows(`year_month=eq.${month}&kubun=eq.${encodeURIComponent(l.kubun)}&item=eq.${encodeURIComponent(l.item)}`, `${formatInvoiceMonth(month)}の「${l.item}」を消します。よろしいですか？`)} style={{ ...dashButton(true), padding: '3px 8px', fontSize: 12 }}>消す</button>}
+                        </td>
+                      </tr>
+                      </React.Fragment>
+                    ))}
+                    {added.map((a, i) => (
+                      <tr key={`added-${i}`} data-sga-added={a.item}>
+                        <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal', paddingLeft: 16 }}>{a.item}<span style={{ color: DASH.yellow, fontSize: 11, marginLeft: 6 }}>新しい項目（{a.kubun}）</span></td>
+                        <td style={dashTd}><input inputMode="numeric" value={a.amount} placeholder="0" onChange={e => setAdded(list => list.map((x, j) => (j === i ? { ...x, amount: e.target.value } : x)))} style={{ ...dashInput, width: isMobile ? 112 : 130, textAlign: 'right' }} /></td>
+                        <td style={{ ...dashTd, width: 1 }}><button onClick={() => setAdded(list => list.filter((_, j) => j !== i))} style={{ ...dashButton(true), padding: '3px 8px', fontSize: 12 }}>やめる</button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 10 }}>
+                <span style={{ fontSize: 13, color: DASH.sub }}>項目を足す：</span>
+                <select id="sga-edit-add-kubun" value={newRow.kubun} onChange={e => setNewRow(r => ({ ...r, kubun: e.target.value }))} style={dashInput}>{SGA_KUBUN.map(k => <option key={k} value={k}>{k}</option>)}</select>
+                <input id="sga-edit-add-item" value={newRow.item} placeholder="項目の名前" onChange={e => setNewRow(r => ({ ...r, item: e.target.value }))} style={{ ...dashInput, width: 160 }} />
+                <input id="sga-edit-add-amount" inputMode="numeric" value={newRow.amount} placeholder="金額" onChange={e => setNewRow(r => ({ ...r, amount: e.target.value }))} style={{ ...dashInput, width: 110, textAlign: 'right' }} />
+                <button id="sga-edit-add" onClick={addRow} style={{ ...dashButton(true), padding: '5px 10px', fontSize: 12 }}>足す</button>
+              </div>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 12 }}>
+                <button id="sga-edit-save" onClick={save} disabled={busy} style={dashButton(!busy)}>保存する</button>
+                {monthRows.length > 0 && (
+                  <button id="sga-edit-clear" onClick={() => removeRows(`year_month=eq.${month}`, `${formatInvoiceMonth(month)}の販管費（${monthRows.length}項目）を全部消して、「未入力」に戻します。\n入れる月をまちがえたときに使います。よろしいですか？`)} disabled={busy}
+                    style={{ ...dashButton(!busy), borderColor: 'rgba(255,106,51,0.55)', color: DASH.orange, background: 'transparent' }}>この月を未入力に戻す</button>
+                )}
+              </div>
+            </>
+          )}
+          {msg.text && <div id="sga-edit-msg" data-status={msg.status} style={{ marginTop: 10, fontSize: 13, lineHeight: 1.7, whiteSpace: 'pre-wrap', color: dashResultColor(msg.status) }}>{msg.text}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ========== AdminPage（管理者ページ：会議用・販管費・営業利益・現場分析） ==========
 const ADMIN_MENU = [
   { id: 'meeting', label: '会議用', Icon: BarChart3 },
@@ -10144,6 +10643,7 @@ function AdminPage({ currentUser, onLogout, onSessionEnd }) {
   const [showDiff, setShowDiff] = useState(false);
   const [showDetail, setShowDetail] = useState(false);
   const [showDone, setShowDone] = useState(false);
+  const [showSgaDetail, setShowSgaDetail] = useState(false); // 販管費の項目ごとの明細（ふだんは閉じておく）
   const [copied, setCopied] = useState('');
   const [aliasDraft, setAliasDraft] = useState({});
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -10194,26 +10694,29 @@ function AdminPage({ currentUser, onLogout, onSessionEnd }) {
     admin.sga.forEach(r => { if (!m.has(r.year_month)) m.set(r.year_month, []); m.get(r.year_month).push(r); });
     return m;
   }, [admin.sga]);
-  // 月の数字：確定した月は確定のときの数字、ほかは今の計算
+  // 月の数字：確定した月は確定のときの数字（販管費も）、ほかは今の計算
   const monthView = useCallback((m) => {
     const c = closingMap.get(m);
+    const liveSga = summarizeSgaMonth(sgaByMonth.get(m));
     if (c?.confirmed && c.snapshot && c.snapshot.totals) {
       const s = c.snapshot;
-      return { month: m, totals: s.totals, projects: s.projects || [], clients: s.clients || [], persons: s.persons || [], confirmed: true, closing: c };
+      const sga = s.sga && typeof s.sga === 'object' ? { ...summarizeSgaMonth([]), ...s.sga } : liveSga;
+      return { month: m, totals: s.totals, projects: s.projects || [], clients: s.clients || [], persons: s.persons || [], sga, confirmed: true, closing: c };
     }
-    return { ...summarizeSalesMonth(book.entries, m), confirmed: false, closing: c || null };
-  }, [closingMap, book]);
+    return { ...summarizeSalesMonth(book.entries, m), sga: liveSga, confirmed: false, closing: c || null };
+  }, [closingMap, book, sgaByMonth]);
 
-  // 選べる月：請求の記録がある月・確定した月と、今月・前月（新しい順）
+  // 選べる月：請求の記録がある月・確定した月・販管費の入った月と、今月・前月（新しい順）
   const monthOptions = React.useMemo(() => {
     const set = new Set([thisMonth, shiftMonth(thisMonth, -1), month]);
     book.entries.forEach(e => set.add(e.month));
     admin.closings.forEach(c => set.add(c.year_month));
+    admin.sga.forEach(r => set.add(r.year_month));
     const list = [...set].filter(isMonthText).sort();
     const out = [];
     for (let m = list[0]; m && m <= list[list.length - 1]; m = shiftMonth(m, 1)) out.push(m);
     return out.reverse();
-  }, [book, admin.closings, thisMonth, month]);
+  }, [book, admin.closings, admin.sga, thisMonth, month]);
 
   const year = Number(month.slice(0, 4));
   const view = monthView(month);
@@ -10224,7 +10727,7 @@ function AdminPage({ currentUser, onLogout, onSessionEnd }) {
   const yearMonths = Array.from({ length: 12 }, (_, i) => {
     const key = `${year}-${String(i + 1).padStart(2, '0')}`;
     const v = monthView(key);
-    return { key, ...v.totals, confirmed: v.confirmed };
+    return { key, ...v.totals, confirmed: v.confirmed, sgaEntered: v.sga.entered, sga: v.sga.total, operatingProfit: v.totals.grossProfit - v.sga.total };
   });
   const ytdKeys = yearMonths.filter(m => m.key <= month).map(m => m.key);
   const ytd = ytdKeys.reduce((t, k) => { const v = monthView(k).totals; return { count: t.count + v.count, revenue: t.revenue + v.revenue, cost: t.cost + v.cost, grossProfit: t.grossProfit + v.grossProfit, metal: t.metal + v.metal }; }, { count: 0, revenue: 0, cost: 0, grossProfit: 0, metal: 0 });
@@ -10252,7 +10755,7 @@ function AdminPage({ currentUser, onLogout, onSessionEnd }) {
     if (!sga.entered) notes.push('・この月の販管費がまだ入っていません（販管費・営業利益は「未入力」のまま確定します）。');
     if (month >= thisMonth) notes.push('・この月はまだ終わっていません。');
     if (snap.totals.count === 0) notes.push('・この月に請求した現場がありません。');
-    const msg = `${formatInvoiceMonth(month)}を確定します。\n売上 ${salesYen(snap.totals.revenue)}・原価 ${salesYen(snap.totals.cost)}・粗利 ${salesYen(snap.totals.grossProfit)}\n確定すると、このあとは確定したときの数字を出します（直すときは確定を外して押し直します）。${notes.length ? `\n\n注意\n${notes.join('\n')}` : ''}\n\nこのまま確定しますか？`;
+    const msg = `${formatInvoiceMonth(month)}を確定します。\n売上 ${salesYen(snap.totals.revenue)}・原価 ${salesYen(snap.totals.cost)}・粗利 ${salesYen(snap.totals.grossProfit)}\n販管費 ${sga.entered ? salesYen(sga.total) : '未入力'}・営業利益 ${sga.entered ? salesYen(snap.totals.grossProfit - sga.total) : '未入力'}\n確定すると、このあとは確定したときの数字を出します（直すときは確定を外して押し直します）。${notes.length ? `\n\n注意\n${notes.join('\n')}` : ''}\n\nこのまま確定しますか？`;
     if (!window.confirm(msg)) return;
     setBusy(true);
     try {
@@ -10331,17 +10834,14 @@ function AdminPage({ currentUser, onLogout, onSessionEnd }) {
         <button aria-label="メニュー" onClick={() => setMobileMenuOpen(true)} style={{ background: 'transparent', border: 'none', color: DASH.text, cursor: 'pointer', padding: 4, display: 'flex' }}><Menu size={24} /></button>
       )}
       <h1 style={{ fontSize: isMobile ? 18 : 26, fontWeight: 800, margin: 0, color: DASH.text, flex: isMobile ? '1 1 auto' : '0 0 auto' }}>{title}</h1>
-      {menu !== 'analysis' && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginLeft: isMobile ? 0 : 'auto' }}>
-          {monthSelect}
-          <DashBadge confirmed={view.confirmed} closing={view.closing} />
-          {isTrial && <span id="dash-trial" style={{ fontSize: 12, fontWeight: 700, color: DASH.yellow, border: '1px solid rgba(248,181,0,0.5)', borderRadius: 99, padding: '1px 9px' }}>試験運用・参考値</span>}
-          {view.confirmed
-            ? <button id="dash-unconfirm" onClick={unconfirmMonth} disabled={!adminReady || busy} style={dashButton(adminReady && !busy)}>確定を外す</button>
-            : <button id="dash-confirm" onClick={confirmMonth} disabled={!adminReady || busy} style={dashButton(adminReady && !busy)}>この月を確定する</button>}
-        </div>
-      )}
-      {menu === 'analysis' && <span style={{ marginLeft: isMobile ? 0 : 'auto', fontSize: 14, color: DASH.sub }}>今日時点（{book.asOf}）</span>}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginLeft: isMobile ? 0 : 'auto' }}>
+        {monthSelect}
+        {menu !== 'analysis' && <DashBadge confirmed={view.confirmed} closing={view.closing} />}
+        {isTrial && <span id="dash-trial" style={{ fontSize: 12, fontWeight: 700, color: DASH.yellow, border: '1px solid rgba(248,181,0,0.5)', borderRadius: 99, padding: '1px 9px' }}>試験運用・参考値</span>}
+        {menu !== 'analysis' && (view.confirmed
+          ? <button id="dash-unconfirm" onClick={unconfirmMonth} disabled={!adminReady || busy} style={dashButton(adminReady && !busy)}>確定を外す</button>
+          : <button id="dash-confirm" onClick={confirmMonth} disabled={!adminReady || busy} style={dashButton(adminReady && !busy)}>この月を確定する</button>)}
+      </div>
     </div>
   );
 
@@ -10569,11 +11069,79 @@ function AdminPage({ currentUser, onLogout, onSessionEnd }) {
       </table>
     </div>
   );
+  // 予想と実績の差（選んだ月に請求が出そろった完了の現場）
+  const fc = rankForecastGaps(book.sites, month);
+  const pctText = (p) => `${p > 0 ? '+' : p < 0 ? '−' : '±'}${Math.abs(p).toFixed(Number.isInteger(p) ? 0 : 1)}%`;
+  const forecastTable = (id, list, startRank = 1) => (
+    <div style={{ overflowX: 'auto' }}>
+      <table id={id} style={{ borderCollapse: 'collapse', width: '100%', minWidth: 760, color: DASH.text }}>
+        <thead><tr>
+          <th style={{ ...dashTh, ...dashLeft }}>順</th><th style={{ ...dashTh, ...dashLeft }}>工事番号</th><th style={{ ...dashTh, ...dashLeft }}>現場名</th><th style={{ ...dashTh, ...dashLeft }}>顧客</th>
+          <th style={dashTh}>予想の原価</th><th style={dashTh}>実績の原価</th><th style={dashTh}>差</th><th style={dashTh}>差の率</th>
+        </tr></thead>
+        <tbody>
+          {list.map((r, i) => {
+            const color = r.pct > 0 ? DASH.orange : r.pct < 0 ? DASH.blue : DASH.text;
+            return (
+              <tr key={r.projectNumber || r.siteName} data-site={r.projectNumber || r.siteName} data-pct={r.pct}>
+                <td style={{ ...dashTd, ...dashLeft, color: DASH.sub }}>{startRank + i}</td>
+                <td style={{ ...dashTd, ...dashLeft }}>{r.projectNumber || '—'}</td>
+                <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal', minWidth: 180 }}>{r.siteName}</td>
+                <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal' }}>{r.client}</td>
+                <td style={dashTd}>{salesYen(r.forecastTotal)}</td>
+                <td style={dashTd}>{salesYen(r.cost)}</td>
+                <td style={{ ...dashTd, color }}>{r.gap > 0 ? '+' : ''}{salesYen(r.gap)}</td>
+                <td style={{ ...dashTd, color, fontWeight: 800, fontSize: isMobile ? 14 : 16 }}>{FORECAST_MARK[r.grade]} {pctText(r.pct)}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+  const forecastCard = (
+    <div id="forecast-card" style={{ ...card, marginBottom: 18 }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 14, flexWrap: 'wrap', marginBottom: 6 }}>
+        <h2 style={cardTitle}>予想と実績の差（{formatInvoiceMonth(month)}）</h2>
+        <span id="forecast-count" style={{ fontSize: 14, color: DASH.sub }}>完了の現場 {fc.doneCount}・予想あり {fc.ranked.length}</span>
+      </div>
+      <div style={{ fontSize: 13, color: DASH.sub, lineHeight: 1.7, marginBottom: 10 }}>
+        その月に請求が出そろった（一括か残金の請求月がその月）完了の現場です。差の率＝（実績の原価−予想の原価）÷予想の原価。
+        千円に丸めて比べ、◎は±5%以内、○は±15%以内（原価分析の「予想と実績」と同じ）。
+        <span style={{ color: DASH.orange }}>オレンジ＝予想より多くかかった</span>・<span style={{ color: DASH.blue }}>青＝予想より少なかった</span>
+      </div>
+      {fc.ranked.length === 0 && <div style={{ fontSize: 14, color: DASH.sub, padding: '6px 0' }}>この月に請求が出そろった完了の現場で、予想が入っているものはありません。</div>}
+      {fc.ranked.length > 0 && fc.ranked.length <= 10 && (
+        <>
+          <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 6 }}>差の率が大きい順（全{fc.ranked.length}現場）</div>
+          {forecastTable('forecast-all', fc.ranked)}
+        </>
+      )}
+      {fc.ranked.length > 10 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div>
+            <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 6 }}>差の率が大きい順（上位5件）</div>
+            {forecastTable('forecast-top', fc.ranked.slice(0, 5))}
+          </div>
+          <div>
+            <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 6 }}>差の率が小さい順（下位5件）</div>
+            {forecastTable('forecast-bottom', [...fc.ranked].reverse().slice(0, 5))}
+          </div>
+        </div>
+      )}
+      {fc.without.length > 0 && (
+        <div id="forecast-excluded" style={{ fontSize: 12, color: DASH.dim, marginTop: 10, lineHeight: 1.6 }}>
+          予想（原価メモ）が入っていないので除いた現場：{fc.without.map(s => `${s.projectNumber || ''} ${s.siteName}`.trim()).join('、')}
+        </div>
+      )}
+    </div>
+  );
   const analysis = (
     <>
+      {forecastCard}
       <div style={{ ...card, marginBottom: 18 }}>
         <div style={{ display: 'flex', alignItems: 'baseline', gap: 14, flexWrap: 'wrap', marginBottom: 6 }}>
-          <h2 style={cardTitle}>仕掛かり（今日時点）</h2>
+          <h2 style={cardTitle}>仕掛かり（今日時点・{book.asOf}）</h2>
           <span id="wip-total" style={{ fontSize: isMobile ? 24 : 34, fontWeight: 800, color: DASH.blue, fontVariantNumeric: 'tabular-nums' }}>{salesYen(wipTotal)}</span>
           <span style={{ fontSize: 14, color: DASH.sub }}>{book.wip.length}現場</span>
         </div>
@@ -10591,18 +11159,133 @@ function AdminPage({ currentUser, onLogout, onSessionEnd }) {
         <div style={{ fontSize: 12, color: DASH.dim, marginTop: 6 }}>売上にも仕掛かりにも入れていません。請求の記録を入れると、その請求月に入ります。</div>
         {showDone && <div style={{ marginTop: 10 }}>{siteTable('done-table', book.doneWithoutBilling)}</div>}
       </div>
-      <div style={{ ...card, color: DASH.sub, fontSize: 14 }}>予想と実績の差（その月に完了した現場の上位・下位5件）は、ステップ3で作ります。</div>
     </>
   );
 
-  // ---------- 販管費・営業利益（ステップ3で作る） ----------
-  const sgaMonth = summarizeSgaMonth(sgaByMonth.get(month));
-  const sgaPage = (
-    <div style={{ ...card, color: DASH.sub, fontSize: 14, lineHeight: 1.8 }}>
-      <div style={{ color: DASH.text, fontWeight: 800, fontSize: 16, marginBottom: 6 }}>販管費・営業利益の画面は、ステップ3で作ります。</div>
-      <div id="sga-status">{admin.loading ? '販管費の表を読み込み中…' : admin.error ? `販管費の表を読めませんでした：${admin.error}` : `販管費の表：読めました（全部で ${admin.sga.length} 行。${formatInvoiceMonth(month)}は${sgaMonth.entered ? `${sgaMonth.items.length}行・合計 ${salesYen(sgaMonth.total)}` : '未入力'}）`}</div>
-      <div id="closing-status">{admin.loading ? '' : admin.error ? '' : `月の確定の表：読めました（確定した月 ${admin.closings.filter(c => c.confirmed).length} か月）`}</div>
+  // ---------- 販管費・営業利益（半年に一度の会議で使う） ----------
+  // 粗利＝黄色、販管費＝青、営業利益・営業利益率＝オレンジ。内訳は 人件費＝黄色、販売費＝青、一般管理費＝オレンジ
+  const SGA_COLORS = { 人件費: DASH.yellow, 販売費: DASH.blue, 一般管理費: DASH.orange };
+  const sg = view.sga;
+  const sgaLive = summarizeSgaMonth(sgaByMonth.get(month));
+  const sgaChanged = view.confirmed && (sgaLive.entered !== sg.entered || Math.abs(sgaLive.total - sg.total) >= 1);
+  const opOf = (v) => v.totals.grossProfit - v.sga.total;
+  const op = sg.entered ? t.grossProfit - sg.total : null;
+  const opRate = op != null ? salesRateValue(op, t.revenue) : null;
+  const sgaYtdViews = ytdKeys.map(k => monthView(k)).filter(v => v.sga.entered);
+  const sgaYtd = sgaYtdViews.reduce((a, v) => ({ revenue: a.revenue + v.totals.revenue, grossProfit: a.grossProfit + v.totals.grossProfit, sga: a.sga + v.sga.total }), { revenue: 0, grossProfit: 0, sga: 0 });
+  const sgaMissing = ytdKeys.filter(k => !monthView(k).sga.entered);
+  const one = (value) => ({ count: 1, value });
+  const withSga = (v) => (v && v.sga.entered ? v : null);
+  const pSga = withSga(prevView), lSga = withSga(lastYearView);
+  const NONE = '未入力';
+  const sgaCards = (
+    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? 'repeat(2, minmax(0,1fr))' : 'repeat(4, minmax(0,1fr))', gap: isMobile ? 10 : 16, marginBottom: 8 }}>
+      <DashKpiCard id="kpi-sga-profit" label="粗利" color={DASH.yellow} value={salesYen(t.grossProfit)} ytd={salesYen(ytd.grossProfit)} isMobile={isMobile} confirmed={view.confirmed} closing={view.closing}
+        mom={changePctText(t.grossProfit, cmp(prevView, x => x.grossProfit))} yoy={lastYearView.totals.count > 0 ? changePctText(t.grossProfit, cmp(lastYearView, x => x.grossProfit)) : null} />
+      <DashKpiCard id="kpi-sga" label="販管費" color={sg.entered ? DASH.blue : DASH.dim} value={sg.entered ? salesYen(sg.total) : NONE} ytd={sgaYtdViews.length ? salesYen(sgaYtd.sga) : NONE} isMobile={isMobile} confirmed={view.confirmed} closing={view.closing}
+        mom={sg.entered && pSga ? changePctText(sg.total, one(pSga.sga.total)) : '—'} yoy={lSga ? (sg.entered ? changePctText(sg.total, one(lSga.sga.total)) : '—') : null} />
+      <DashKpiCard id="kpi-op" label="営業利益" color={op != null ? DASH.orange : DASH.dim} value={op != null ? salesYen(op) : NONE} ytd={sgaYtdViews.length ? salesYen(sgaYtd.grossProfit - sgaYtd.sga) : NONE} isMobile={isMobile} confirmed={view.confirmed} closing={view.closing}
+        mom={op != null && pSga ? changePctText(op, one(opOf(pSga))) : '—'} yoy={lSga ? (op != null ? changePctText(op, one(opOf(lSga))) : '—') : null} />
+      <DashKpiCard id="kpi-op-rate" label="営業利益率" color={op != null ? DASH.orange : DASH.dim} value={op != null ? salesPctText(opRate) : NONE} ytd={sgaYtdViews.length ? salesPctText(salesRateValue(sgaYtd.grossProfit - sgaYtd.sga, sgaYtd.revenue)) : NONE} isMobile={isMobile} confirmed={view.confirmed} closing={view.closing}
+        mom={op != null && pSga && pSga.totals.revenue > 0 ? changePointText(opRate, one(opOf(pSga) / pSga.totals.revenue * 100)) : '—'}
+        yoy={lSga ? (op != null && lSga.totals.revenue > 0 ? changePointText(opRate, one(opOf(lSga) / lSga.totals.revenue * 100)) : '—') : null} />
     </div>
+  );
+  const sgaYtdNote = (
+    <div id="sga-ytd-note" style={{ fontSize: 12, color: DASH.dim, marginBottom: isMobile ? 12 : 18, lineHeight: 1.6 }}>
+      営業利益＝粗利−販管費、営業利益率＝営業利益÷売上（{formatInvoiceMonth(month)}の売上 {salesYen(t.revenue)}）。金属売上は入れていません。
+      {sgaYtdViews.length === 0
+        ? `　年累計（${year}年1月〜${Number(month.slice(5))}月）には、販管費の入った月がありません。`
+        : sgaMissing.length > 0 ? `　年累計の販管費・営業利益は、販管費の入っている月（${sgaYtdViews.map(v => `${Number(v.month.slice(5))}月`).join('・')}）だけで出しています。` : ''}
+    </div>
+  );
+  const kubunParts = SGA_KUBUN.map(k => ({ label: k, value: sg.byKubun?.[k] || 0, color: SGA_COLORS[k] }));
+  const kubunPositive = kubunParts.reduce((s, p) => s + Math.max(0, p.value), 0);
+  const sgaBreakdown = (
+    <div style={card}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+        <h2 style={cardTitle}>販管費の内訳（{formatInvoiceMonth(month)}）</h2>
+      </div>
+      {!adminReady && <div style={{ color: DASH.orange, fontSize: 14 }}>販管費の表を読めないので、出せません。</div>}
+      {adminReady && !sg.entered && <div id="sga-none" style={{ color: DASH.sub, fontSize: 14, padding: '6px 0' }}>この月の販管費は「未入力」です。下の「貼り付け」か「手で直す」で入れます。</div>}
+      {adminReady && sg.entered && (
+        <>
+          {/* 円グラフを上に、区分ごとの金額をその下に（カードの幅が狭くても名前が折れないように） */}
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: isMobile ? 12 : 16 }}>
+            <DashDonut parts={kubunParts} size={200} centerLabel="販管費" centerValue={salesYen(sg.total)} />
+            <div id="sga-kubun" style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%', maxWidth: 520 }}>
+              {kubunParts.map(p => (
+                <div key={p.label} data-kubun={p.label} style={{ display: 'grid', gridTemplateColumns: 'auto minmax(0,1fr) auto auto', gap: 10, alignItems: 'baseline' }}>
+                  <span style={{ width: 14, height: 14, borderRadius: 4, background: p.color, display: 'inline-block', alignSelf: 'center' }} />
+                  <span style={{ fontSize: isMobile ? 15 : 17, fontWeight: 700, whiteSpace: 'nowrap' }}>{p.label}</span>
+                  <span data-amount style={{ fontSize: isMobile ? 17 : 22, fontWeight: 800, fontVariantNumeric: 'tabular-nums', color: p.color }}>{salesYen(p.value)}</span>
+                  <span style={{ fontSize: 13, color: DASH.sub, minWidth: 52, textAlign: 'right' }}>{kubunPositive > 0 && p.value > 0 ? `${(p.value / kubunPositive * 100).toFixed(1)}%` : '—'}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+          <button id="sga-detail-toggle" onClick={() => setShowSgaDetail(v => !v)} style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 8, background: 'transparent', border: 'none', color: DASH.text, cursor: 'pointer', padding: 0, fontFamily: 'inherit', fontSize: 15, fontWeight: 800 }}>
+            {showSgaDetail ? '▼' : '▶'} 項目ごとの明細（{sg.items.length}項目）
+          </button>
+          {showSgaDetail && (
+            <div style={{ overflowX: 'auto', marginTop: 8 }}>
+              <table id="sga-detail-table" style={{ borderCollapse: 'collapse', width: '100%', minWidth: isMobile ? 0 : 360, color: DASH.text }}>
+                <tbody>
+                  {SGA_KUBUN.map(k => (
+                    <React.Fragment key={k}>
+                      <tr data-sga-kubun={k}>
+                        <td style={{ ...dashTd, ...dashLeft, fontWeight: 800, color: SGA_COLORS[k], borderTop: `1px solid ${DASH.line}` }}>{k}</td>
+                        <td style={{ ...dashTd, fontWeight: 800, color: SGA_COLORS[k], borderTop: `1px solid ${DASH.line}` }}>{salesYen(sg.byKubun?.[k] || 0)}</td>
+                      </tr>
+                      {sgaDetailLines(sg.items, k).map(l => (
+                        <tr key={`${k}-${l.type}-${l.item || l.label}`} {...(l.type === 'group' ? { 'data-sga-group': l.label } : { 'data-sga-item': l.item })}>
+                          <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal', paddingLeft: l.indent ? 40 : 22, fontWeight: l.type === 'group' ? 700 : 400, color: l.indent ? DASH.sub : DASH.text }}>{l.type === 'group' ? `${l.label} 小計` : l.label}</td>
+                          <td style={{ ...dashTd, fontWeight: l.type === 'group' ? 700 : 400, color: l.indent ? DASH.sub : DASH.text }}>{salesYen(l.amount)}</td>
+                        </tr>
+                      ))}
+                    </React.Fragment>
+                  ))}
+                  <tr><td style={{ ...dashTd, ...dashLeft, fontWeight: 800, borderTop: `2px solid ${DASH.line}` }}>販管費 合計</td><td style={{ ...dashTd, fontWeight: 800, borderTop: `2px solid ${DASH.line}` }}>{salesYen(sg.total)}</td></tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+      <SgaEditPanel month={month} rows={admin.sga} closingMap={closingMap} thisMonth={thisMonth} user={currentUser?.userId || ''} adminReady={adminReady} onSaved={loadAdmin} isMobile={isMobile} />
+    </div>
+  );
+  const sgaPage = (
+    <>
+      {diffNotice}
+      {sgaChanged && (
+        <div id="sga-diff" style={{ ...card, marginBottom: 16, borderColor: 'rgba(255,106,51,0.6)', background: 'rgba(255,106,51,0.08)', color: DASH.orange, fontSize: isMobile ? 14 : 16, fontWeight: 800 }}>
+          ⚠ 確定のあとに販管費が変わりました（確定 {sg.entered ? salesYen(sg.total) : '未入力'} → 今 {sgaLive.entered ? salesYen(sgaLive.total) : '未入力'}）
+          <div style={{ fontSize: 12, color: DASH.sub, marginTop: 6, fontWeight: 400 }}>画面の数字は確定したときのままです。今の数字にするときは、確定を外して押し直してください。</div>
+        </div>
+      )}
+      {sgaCards}
+      {sgaYtdNote}
+      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0,1fr)' : 'minmax(0,1.15fr) minmax(0,1fr)', gap: isMobile ? 12 : 18, marginBottom: isMobile ? 12 : 18, alignItems: 'start' }}>
+        <div style={card}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', marginBottom: 10 }}>
+            <h2 style={cardTitle}>月次推移（{year}年）</h2>
+            <span style={{ fontSize: 14, color: DASH.sub }}>{legendDot(DASH.yellow)}粗利</span>
+            <span style={{ fontSize: 14, color: DASH.sub }}>{legendDot(DASH.blue)}販管費</span>
+            <span style={{ fontSize: 14, color: DASH.sub }}><span style={{ display: 'inline-block', width: 18, height: 3, borderRadius: 2, background: DASH.orange, marginRight: 6, verticalAlign: '4px' }} />営業利益</span>
+          </div>
+          <DashBarLineChart id="sga-trend-chart" ariaLabel={`${year}年の月ごとの粗利・販管費・営業利益`} months={yearMonths} selected={month} isMobile={isMobile}
+            bars={[{ key: 'grossProfit', color: DASH.yellow, label: '粗利', show: m => m.count > 0 }, { key: 'sga', color: DASH.blue, label: '販管費', show: m => m.sgaEntered }]}
+            line={{ key: 'operatingProfit', color: DASH.orange, label: '営業利益', show: m => m.sgaEntered }} />
+          <div style={{ fontSize: 12, color: DASH.dim, marginTop: 6 }}>販管費が未入力の月は、販管費の棒と営業利益の線を出していません。確定した月は確定したときの数字です。</div>
+        </div>
+        {sgaBreakdown}
+      </div>
+      <SgaPastePanel rows={admin.sga} closingMap={closingMap} thisMonth={thisMonth} user={currentUser?.userId || ''} adminReady={adminReady} onSaved={loadAdmin} />
+      <div id="sga-status" style={{ fontSize: 12, color: DASH.dim, marginBottom: 18 }}>
+        {admin.loading ? '販管費の表を読み込み中…' : admin.error ? `販管費の表を読めませんでした：${admin.error}` : `販管費の表：読めました（全部で ${admin.sga.length} 行）・月の確定の表：読めました（確定した月 ${admin.closings.filter(c => c.confirmed).length} か月）`}
+      </div>
+    </>
   );
 
   return (

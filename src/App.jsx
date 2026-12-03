@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, Fragment } from 'react';
-import { ChevronLeft, ChevronDown, Plus, Save, Trash2, BarChart3, FileText, Settings, Menu, X, Home, Check, LogOut, Calendar, Activity, TrendingUp, TrendingDown, MessageCircle } from 'lucide-react';
+import { ChevronLeft, ChevronDown, Plus, Save, Trash2, BarChart3, FileText, Settings, Menu, X, Home, Check, LogOut, Calendar, Activity, TrendingUp, TrendingDown, MessageCircle, ShieldCheck, HardHat } from 'lucide-react';
 import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import SplashScreen from './components/SplashScreen/SplashScreen';
 import WacLogo from './components/WacLogo/WacLogo';
@@ -818,7 +818,8 @@ function SectionHeader({ title }) {
 }
 
 // ========== Sidebar ==========
-function Sidebar({ currentPage, onNavigate, sidebarOpen, setSidebarOpen, onLogout }) {
+// onSwitchToAdmin：このブラウザに管理者のログインが残っているときだけ渡す（無ければ「管理者ページへ」を出さない）
+function Sidebar({ currentPage, onNavigate, sidebarOpen, setSidebarOpen, onLogout, onSwitchToAdmin }) {
   const navItems = [
     { id: 'home', label: 'ホーム', icon: Home },
     { id: 'project', label: 'PROJECT', icon: FileText },
@@ -863,6 +864,13 @@ function Sidebar({ currentPage, onNavigate, sidebarOpen, setSidebarOpen, onLogou
               </nav>
             </div>
             <div className="border-t" style={{ borderColor:'#E8E8E8', padding:'16px', paddingBottom:'calc(16px + env(safe-area-inset-bottom, 0px))' }}>
+              {onSwitchToAdmin && (
+                <button id="switch-to-admin" onClick={onSwitchToAdmin} className="w-full px-4 py-3 mb-2 text-sm font-medium transition-colors flex items-center gap-3 rounded-lg"
+                  style={{ background:'#FDF2F8', border:'1px solid #FBCFE8', color:'#BE185D' }}>
+                  <ShieldCheck className="h-5 w-5" />
+                  <span>管理者ページへ</span>
+                </button>
+              )}
               <button onClick={onLogout} className="w-full px-4 py-3 text-sm font-medium transition-colors flex items-center gap-3 rounded-lg"
                 style={{ background:'#F4F4F4', border:'none', color:'#666' }}>
                 <LogOut className="h-5 w-5" />
@@ -883,25 +891,50 @@ function Sidebar({ currentPage, onNavigate, sidebarOpen, setSidebarOpen, onLogou
 // それ以外のID（外した協力会社用など）や、古い形で判断できないときは null を返し、ログイン画面を出す。
 // ブラウザに残ったデータは消さない（ログインし直すと上書きされる）。
 // ※ ログインできるIDを変えるときは、下の LoginPage の handleLogin と一緒にここも直す。
-function restoreSavedLogin() {
-  try {
-    const saved = JSON.parse(localStorage.getItem('wac_user'));
-    const userId = saved && typeof saved === 'object' ? saved.userId : null;
-    if (userId === 'face1991' || userId === 'ryokuka2005') return { type: 'company', userId };
-    if (saved && saved.type === 'admin') {
-      const session = adminAuth.current();
-      if (session) return { type: 'admin', userId: session.email };
-    }
-  } catch {}
+// 2026-12 会社用と管理者のログインを、同じブラウザに両方残す。
+// ・会社用のログイン：wac_company_login（前の形で wac_user にだけ入っているものも読む）
+// ・管理者のログイン：wac_admin_session（adminAuth。管理者の印が付いているときだけ使う）
+// ・今どちらの画面にいるか：wac_user（前と同じ場所。会社用なら { type:'company', userId }、管理者なら { type:'admin', userId:メール }）
+// ログアウトは、今いる側のログインだけを消す。もう片方が残っていれば、そちらの画面に移る。
+const COMPANY_LOGIN_KEY = 'wac_company_login';
+const COMPANY_LOGIN_IDS = ['face1991', 'ryokuka2005'];
+const readStoredJson = (key) => { try { const v = JSON.parse(localStorage.getItem(key)); return v && typeof v === 'object' ? v : null; } catch { return null; } };
+// このブラウザに残っている会社用のログイン（無ければ null）
+function savedCompanyLogin() {
+  for (const key of [COMPANY_LOGIN_KEY, 'wac_user']) {
+    const v = readStoredJson(key);
+    if (v && COMPANY_LOGIN_IDS.includes(v.userId)) return { type: 'company', userId: v.userId };
+  }
   return null;
+}
+function storeCompanyLogin(user) {
+  try { if (user) localStorage.setItem(COMPANY_LOGIN_KEY, JSON.stringify({ type: 'company', userId: user.userId })); else localStorage.removeItem(COMPANY_LOGIN_KEY); } catch {}
+}
+// このブラウザに残っている管理者のログイン（管理者の印が付いているときだけ。無ければ null）
+function savedAdminLogin() {
+  const session = adminAuth.current();
+  return session ? { type: 'admin', userId: session.email } : null;
+}
+// 今いる側を覚える（null なら、どちらにもいない＝ログイン画面）
+function storeActiveLogin(user) {
+  try { if (user) localStorage.setItem('wac_user', JSON.stringify(user)); else localStorage.removeItem('wac_user'); } catch {}
+}
+function restoreSavedLogin() {
+  const company = savedCompanyLogin();
+  // 前の形（wac_user にだけ会社用が入っている）は、管理者で入っても消えないように、会社用の場所にも写しておく
+  if (company && !readStoredJson(COMPANY_LOGIN_KEY)) storeCompanyLogin(company);
+  const admin = savedAdminLogin();
+  if (readStoredJson('wac_user')?.type === 'admin' && admin) return admin;
+  return company || admin;
 }
 
 // ========== LoginPage ==========
-function LoginPage({ onLogin }) {
+// initialMode：'admin' なら管理者の側を開いておく。onBack・backLabel：もう片方のログインが残っているときの「戻る」ボタン
+function LoginPage({ onLogin, initialMode, onBack, backLabel }) {
   const [userId, setUserId] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
-  const [mascot, setMascot] = useState('kun'); // 'kun' or 'chan'
+  const [mascot, setMascot] = useState(initialMode === 'admin' ? 'chan' : 'kun'); // 'kun' or 'chan'
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
   const isAdminMode = mascot === 'chan';
@@ -984,6 +1017,12 @@ function LoginPage({ onLogin }) {
               style={{width:'100%', padding:'13px', borderRadius:10, fontWeight:700, fontSize:14, background: mascot === 'kun' ? (isLoggingIn ? '#A5B4FC' : '#6366F1') : (isLoggingIn ? '#F9A8D4' : '#EC4899'), color:'#fff', border:'none', cursor: isLoggingIn ? 'not-allowed' : 'pointer', fontFamily:'inherit', transition:'all .2s', boxShadow:'0 4px 12px rgba(0,0,0,0.15)'}}>
               {isLoggingIn ? '...' : (mascot === 'chan' ? '管理者ログイン' : 'ログイン')}
             </button>
+            {onBack && (
+              <button id="login-back" onClick={onBack} disabled={isLoggingIn}
+                style={{width:'100%', marginTop:10, padding:'11px', borderRadius:10, fontWeight:600, fontSize:13, background:'#fff', color:'#4B5563', border:'1px solid #E5E7EB', cursor:'pointer', fontFamily:'inherit'}}>
+                {backLabel}
+              </button>
+            )}
           </div>
         </div>
         <p style={{fontSize:11, color:'#9CA3AF', marginTop:24}}>© 2026 FREAKS lab.</p>
@@ -10631,7 +10670,7 @@ const ADMIN_MENU = [
   { id: 'sga', label: '販管費・営業利益', Icon: TrendingUp },
   { id: 'analysis', label: '現場分析', Icon: Activity },
 ];
-function AdminPage({ currentUser, onLogout, onSessionEnd }) {
+function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwitchToCompany, onAddCompanyLogin }) {
   const today = React.useMemo(() => new Date(), []);
   const thisMonth = monthOfDate(today);
   const [menu, setMenu] = useState('meeting');
@@ -11311,6 +11350,9 @@ function AdminPage({ currentUser, onLogout, onSessionEnd }) {
         <div style={{ marginTop: 'auto', padding: 10, borderRadius: 10, background: DASH.inner, fontSize: 12 }}>
           <div style={{ fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={currentUser?.userId || ''}>{currentUser?.userId || ''}</div>
           <div id="admin-connection" style={{ color: admin.error ? DASH.orange : DASH.sub, marginTop: 2 }}>{admin.loading ? '管理者の接続：確かめ中…' : admin.error ? '管理者の接続：読めません' : '管理者の接続：OK'}</div>
+          {hasCompanyLogin
+            ? <button id="switch-to-company" onClick={onSwitchToCompany} style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 6, background: 'rgba(248,181,0,0.13)', border: `1px solid rgba(248,181,0,0.45)`, color: DASH.yellow, borderRadius: 8, padding: '7px 10px', cursor: 'pointer', fontFamily: 'inherit', fontSize: 13, fontWeight: 700, width: '100%' }}><HardHat size={15} />職長の画面へ</button>
+            : <button id="add-company-login" onClick={onAddCompanyLogin} title="会社用のIDとパスワードで入ると、このあとは「職長の画面へ」で行き来できます" style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 6, background: 'transparent', border: `1px dashed ${DASH.line}`, color: DASH.sub, borderRadius: 8, padding: '6px 10px', cursor: 'pointer', fontFamily: 'inherit', fontSize: 12, width: '100%' }}><HardHat size={14} />会社用でもログインする</button>}
           <button id="admin-logout" onClick={onLogout} style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 6, background: 'transparent', border: `1px solid ${DASH.line}`, color: DASH.sub, borderRadius: 8, padding: '6px 10px', cursor: 'pointer', fontFamily: 'inherit', fontSize: 12, width: '100%' }}><LogOut size={14} />ログアウト</button>
         </div>
       </aside>
@@ -12057,28 +12099,78 @@ export default function LOGIOApp() {
   };
 
 
-  const handleLogin = (user) => {
+  // ---------- 会社用と管理者の、2つのログイン（2026-12。restoreSavedLogin の上の説明を参照） ----------
+  // もう片方のログインを残したまま、ログイン画面を出すとき（管理者ページから会社用を足す・管理者のログインが切れた）
+  // { mode: 'company' | 'admin', back: 'company' | 'admin', backLabel }
+  const [loginForm, setLoginForm] = useState(null);
+  // 今いる側を離れる：入力中の札を外す（ログアウトと同じ）
+  const leaveCurrentSide = () => {
+    if (selectedSite && currentUser) siteLocks.release(selectedSite, currentUser.userId);
+    setSelectedSite(''); setSidebarOpen(false); setLockStatus(null);
+  };
+  // その側の画面を出す（パスワードは聞かない。ログインが残っているときだけ呼ぶ）
+  const showSide = (user) => {
+    const switching = isLoggedIn;
+    storeActiveLogin(user);
+    setLoginForm(null);
     setCurrentUser(user);
     setIsLoggedIn(true);
-    try { localStorage.setItem('wac_user', JSON.stringify(user)); } catch {}
+    if (user.type === 'admin') themeSong.stop(); // 管理者ページにはテーマ曲の停止ボタンが無い
+    else if (switching) { setCurrentPage('home'); loadSites(); } // 職長の画面に切り替えたときは、現場の一覧を読み直す
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
-  const handleLogout = () => {
-    if (confirm('ログアウトしますか？')) {
-      themeSong.stop(); // テーマ曲はログアウトで止める
-      if (selectedSite && currentUser) siteLocks.release(selectedSite, currentUser.userId);
-      if (currentUser?.type === 'admin') adminAuth.signOut();
-      try { localStorage.removeItem('wac_user'); } catch {}
-      setIsLoggedIn(false); setCurrentUser(null); setSelectedSite(''); setSidebarOpen(false); setLockStatus(null);
-      window.scrollTo({ top: 0, behavior: 'instant' });
-    }
+  const handleLogin = (user) => {
+    if (user.type === 'company') storeCompanyLogin(user);
+    showSide(user);
   };
-  // 管理者のログインが切れたとき（作り直せない・印が外れた）：たずねずにログイン画面へ戻す
-  const handleAdminSessionEnd = () => {
-    adminAuth.signOut();
-    try { localStorage.removeItem('wac_user'); } catch {}
+  // 管理者ページ ⇄ 職長の画面（ログインが残っている側へ。もう片方のログインは消さない）
+  const switchSide = (target) => {
+    const user = target === 'admin' ? savedAdminLogin() : savedCompanyLogin();
+    if (!user) {
+      setSidebarOpen(false);
+      window.alert(target === 'admin' ? 'このブラウザには、管理者のログインが残っていません。' : 'このブラウザには、会社用のログインが残っていません。');
+      return;
+    }
+    if (!confirmLeave()) return;
+    leaveCurrentSide();
+    showSide(user);
+  };
+  // ログアウト：今いる側のログインだけを消す。もう片方が残っていれば、そちらの画面に移る
+  const handleLogout = () => {
+    const adminSide = currentUser?.type === 'admin';
+    const other = adminSide ? savedCompanyLogin() : savedAdminLogin();
+    const question = !other ? 'ログアウトしますか？'
+      : adminSide ? '管理者ページからログアウトしますか？\n会社用のログインは残るので、職長の画面に切り替わります。'
+      : '職長の画面（会社用）からログアウトしますか？\n管理者のログインは残るので、管理者ページに切り替わります。';
+    if (!window.confirm(question)) return;
+    themeSong.stop(); // テーマ曲はログアウトで止める
+    leaveCurrentSide();
+    if (adminSide) adminAuth.signOut(); else storeCompanyLogin(null);
+    if (other) { showSide(other); return; }
+    storeActiveLogin(null);
     setIsLoggedIn(false); setCurrentUser(null);
     window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+  // 管理者のログインが切れたとき（作り直せない・印が外れた）：たずねずに管理者のログインを消す。
+  // 会社用のログインが残っていれば、管理者のログイン画面に「職長の画面へ」を付けて出す。無ければ前と同じログイン画面
+  const handleAdminSessionEnd = () => {
+    adminAuth.signOut();
+    const company = savedCompanyLogin();
+    if (company) {
+      storeActiveLogin(company);
+      setCurrentUser(company);
+      setLoginForm({ mode: 'admin', back: 'company', backLabel: '職長の画面へ（会社用のログインは残っています）' });
+    } else {
+      storeActiveLogin(null);
+      setIsLoggedIn(false); setCurrentUser(null);
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+  // ログイン画面の「戻る」：残っている側の画面へ。消えていれば、ふつうのログイン画面
+  const backFromLoginForm = () => {
+    const user = loginForm?.back === 'admin' ? savedAdminLogin() : savedCompanyLogin();
+    if (user) { showSide(user); return; }
+    setLoginForm(null); storeActiveLogin(null); setIsLoggedIn(false); setCurrentUser(null);
   };
 
   // ★ リロード
@@ -12458,9 +12550,14 @@ export default function LOGIOApp() {
   };
 
   if (showSplash) return <SplashScreen ready={splashReady} onFinish={() => setShowSplash(false)} />;
+  if (loginForm) return <LoginPage key={`login-${loginForm.mode}`} initialMode={loginForm.mode} onLogin={handleLogin} onBack={backFromLoginForm} backLabel={loginForm.backLabel} />;
   if (!isLoggedIn) return <LoginPage onLogin={handleLogin} />;
-  // ★ 管理者ログイン時は AdminPage を表示
-  if (currentUser?.type === 'admin') return <AdminPage currentUser={currentUser} onLogout={handleLogout} onSessionEnd={handleAdminSessionEnd} />;
+  // ★ 管理者ログイン時は AdminPage を表示（会社用のログインが残っていれば「職長の画面へ」、無ければ「会社用でもログインする」）
+  if (currentUser?.type === 'admin') return (
+    <AdminPage currentUser={currentUser} onLogout={handleLogout} onSessionEnd={handleAdminSessionEnd}
+      hasCompanyLogin={!!savedCompanyLogin()} onSwitchToCompany={() => switchSide('company')}
+      onAddCompanyLogin={() => setLoginForm({ mode: 'company', back: 'admin', backLabel: '管理者ページに戻る' })} />
+  );
 
   // ★ マスコット常駐ロジック（ホーム・日報一覧・分析ページのみ表示）
   const MASCOT_PAGES = ['home', 'list', 'analysis'];
@@ -12478,7 +12575,8 @@ export default function LOGIOApp() {
 
   return (
     <div className="min-h-screen bg-transparent flex" style={{ overflowX: (currentPage === 'pdf' || currentPage === 'order_pdf') ? 'auto' : 'hidden' }}>
-      <Sidebar currentPage={currentPage} onNavigate={handleNavigate} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} onLogout={handleLogout} />
+      <Sidebar currentPage={currentPage} onNavigate={handleNavigate} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} onLogout={handleLogout}
+        onSwitchToAdmin={savedAdminLogin() ? () => switchSide('admin') : null} />
       <div className="flex flex-col flex-1 bg-transparent">
         <Header
           showMenuButton onMenuClick={() => setSidebarOpen(true)}

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "mode": "update",
+      "projectNumber": "2026-000",
+      "billingRecords": [
+        {
+          "month": "2026-11",
+          "kind": "出来高",
+          "amount": 400000,
+          "memo": "着手金"
+        },
+        {
+          "month": "2026-12",
+          "kind": "残金",
+          "amount": 600000,
+          "memo": ""
+        }
+      ]
+    }
+  ]
+}

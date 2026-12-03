@@ -1697,15 +1697,101 @@ const buildInvoiceMonthOptions = (currentValue, today = new Date()) => {
   return options;
 };
 
+// ========== 請求の記録（project_info.billing_records） ==========
+// 1つの現場に何行でも入れる。DBの行は { month: 'YYYY-MM', kind, amount（税抜・円。0より大きい数）, memo }。
+// 種類は 一括／出来高／残金 の3つ。値引きや訂正は、元の行の金額を打ち直す（その請求月の売上が直る）。
+// 画面では金額を入力欄の文字で持つ（{ month, kind, amount: '1300000', memo }）。
+// 古い欄（billing_amount・invoice_month）には、請求が出そろった現場（一括か残金がある）だけ「合計」と「いちばん新しい請求月」を書く。
+// 出来高の途中（残金がまだ）の現場は古い欄を空にするので、現場ごとの画面の工事売上は見積＋追加の仮の数字のままになる。
+// DBの請求の記録が空（null）の現場は、古い欄に金額と請求月の両方があれば「一括」1行として読む（移す前の現場）。
+const BILLING_KINDS = ['一括', '出来高', '残金'];
+const BILLING_KIND_NOTES = {
+  一括: '1回で全部を請求',
+  出来高: '途中までの請求（着手金も）',
+  残金: '出来高の現場の最後の請求',
+};
+const isMonthText = (v) => /^\d{4}-(0[1-9]|1[0-2])$/.test(String(v ?? '').trim());
+const monthOfDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; // 今日の月 'YYYY-MM'
+// 金額の文字 → 数（空・数でないときは NaN）。マイナスの金額は止めるために、「-150,000」「−150000」も数として読む
+const billingAmountNumber = (v) => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  const t = String(v ?? '').trim().replace(/^[−ー－]/, '-').replace(/[,，\s円¥￥]/g, '');
+  if (t === '' || t === '-') return NaN;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : NaN;
+};
+const billingRowAmount = (r) => { const n = billingAmountNumber(r?.amount); return Number.isFinite(n) ? n : 0; };
+// DBの値 → 画面の行
+const billingRowsFromDb = (value) => (Array.isArray(value) ? value : [])
+  .filter(r => r && typeof r === 'object' && !Array.isArray(r))
+  .map(r => ({ month: normalizeInvoiceMonth(r.month), kind: String(r.kind ?? ''), amount: r.amount == null || r.amount === '' ? '' : String(r.amount), memo: String(r.memo ?? '') }));
+// 画面の行 → DBに入れる形（金額は数）
+const billingRowsToDb = (rows) => (rows || []).map(r => ({ month: normalizeInvoiceMonth(r.month), kind: r.kind, amount: billingAmountNumber(r.amount), memo: String(r.memo ?? '').trim() }));
+// 開いたとき（保存したとき）と変わったかを比べるための文字
+const billingRowsKey = (rows) => JSON.stringify(billingRowsToDb(rows));
+// 開いたとき（保存したとき）に請求の記録の行があったか
+const billingHadSavedRows = (info) => (info.billingRecordsSaved ?? '[]') !== '[]';
+// 請求が出そろっているか（一括か残金がある）
+const billingIsComplete = (rows) => (rows || []).some(r => r.kind === '一括' || r.kind === '残金');
+const billingRowsTotal = (rows) => (rows || []).reduce((s, r) => s + billingRowAmount(r), 0);
+// 古い欄に書く値：出そろっていれば { amount: 合計, month: いちばん新しい請求月 }、まだなら null
+const billingLegacyValues = (rows) => {
+  if (!billingIsComplete(rows)) return null;
+  const month = (rows || []).map(r => normalizeInvoiceMonth(r.month)).filter(isMonthText).sort().pop() || '';
+  return { amount: billingRowsTotal(rows), month };
+};
+// 保存で送る欄（請求の記録と、古い欄）
+const billingColumns = (rows) => {
+  const legacy = billingLegacyValues(rows);
+  return { billing_records: billingRowsToDb(rows), billing_amount: legacy ? legacy.amount : null, invoice_month: legacy && legacy.month ? legacy.month : null };
+};
+// 一覧や貼り付けの要約に出す文字
+const billingRowsText = (rows) => (rows || []).length === 0 ? '（なし）'
+  : rows.map(r => `${formatInvoiceMonth(r.month) || '請求月なし'} ${r.kind || '種類なし'} ${Number.isFinite(billingAmountNumber(r.amount)) ? `¥${formatCurrency(billingAmountNumber(r.amount))}` : '金額なし'}${String(r.memo || '').trim() ? `（${String(r.memo).trim()}）` : ''}`).join('・');
+// 請求の記録の確かめ。合わないところを、分かる言葉で返す（空の配列なら合っている）
+// hadSavedRows＝開いたとき（保存してあるとき）に行があったか（完了の現場で全部消すのを止める）
+const validateBillingRows = (rows, status, hadSavedRows = false) => {
+  const errors = [];
+  const list = rows || [];
+  list.forEach((r, i) => {
+    const w = `${i + 1}行目`;
+    if (!BILLING_KINDS.includes(r.kind)) errors.push(`${w}：種類を「${BILLING_KINDS.join('」「')}」のどれかにしてください`);
+    if (!isMonthText(r.month)) errors.push(`${w}：請求月を入れてください（請求書の発行月か締めの月）`);
+    const n = billingAmountNumber(r.amount);
+    if (!Number.isFinite(n)) errors.push(`${w}：金額（税抜）を数で入れてください`);
+    else if (n === 0) errors.push(`${w}：金額が0円です（要らない行は ✕ で消してください）`);
+    else if (n < 0) errors.push(`${w}：金額はプラスで入れてください（値引きや訂正は、その行の金額を打ち直してください）`);
+  });
+  const count = k => list.filter(r => r.kind === k).length;
+  if (count('一括') > 1) errors.push('「一括」は1つの現場に1行までです（値引きや訂正は、その行の金額を打ち直してください）');
+  if (count('一括') > 0 && (count('出来高') > 0 || count('残金') > 0)) errors.push('「一括」と「出来高」「残金」は一緒に入れられません（1回で請求した現場は一括、何回かに分けて請求した現場は出来高と残金です）');
+  if (count('残金') > 1) errors.push('「残金」は1行までです');
+  const zan = list.find(r => r.kind === '残金');
+  if (zan && isMonthText(zan.month)) {
+    const later = list.filter(r => r.kind === '出来高' && isMonthText(r.month) && r.month > zan.month);
+    if (later.length) errors.push(`「残金」の請求月（${formatInvoiceMonth(zan.month)}）が、「出来高」の請求月（${later.map(r => formatInvoiceMonth(r.month)).join('・')}）より前になっています`);
+  }
+  if (status === '完了' && list.length === 0 && hadSavedRows) errors.push('完了の現場の請求の記録は、全部は消せません（直すときは、行を書き換えてください）');
+  if (status === '完了' && list.length > 0 && !billingIsComplete(list)) errors.push('完了の現場は、「一括」か「残金」の行が要ります（出来高で請求している現場は、最後の請求を「残金」で入れてください）');
+  return errors;
+};
+// 請求の記録を入れ替えたときの案件情報。古い欄の値（現場ごとの画面の工事売上に使う）も、保存のときと同じ決まりで合わせる
+const withBillingRows = (info, rows) => {
+  const legacy = billingLegacyValues(rows);
+  if (legacy) return { ...info, billingRecords: rows, billingAmount: String(legacy.amount), invoiceMonth: legacy.month };
+  // 出そろっていないとき：開いたときのままなら開いたときの値、変えたなら空（出来高の途中は見積＋追加の仮の数字で出す）
+  if (billingRowsKey(rows) === (info.billingRecordsSaved ?? '[]')) return { ...info, billingRecords: rows, billingAmount: info.billingAmountLoaded ?? '', invoiceMonth: info.savedInvoiceMonth ?? '' };
+  return { ...info, billingRecords: rows, billingAmount: '', invoiceMonth: '' };
+};
+
 // ステータスを「完了」にするときに必要な項目のうち、入っていないもの
 const missingForCompletion = (info) => {
-  const missing = [];
-  if (!(parseNumericValue(info.billingAmount) > 0)) missing.push('請求金額');
-  if (!normalizeInvoiceMonth(info.invoiceMonth)) missing.push('請求月');
-  return missing;
+  const rows = info.billingRecords || [];
+  if (billingIsComplete(rows)) return [];
+  return [rows.some(r => r.kind === '出来高') ? '請求の記録の「残金」' : '請求の記録（「一括」か「残金」）'];
 };
 const completionBlockedMessage = (missing) =>
-  `請求金額と請求月を入力してから、ステータスを「完了」にしてください。\n\n未入力：${missing.join('・')}`;
+  `請求の記録に「一括」か「残金」の行を入れてから、ステータスを「完了」にしてください。\n出来高で請求している現場は、最後の請求を「残金」で入れます。\n\n未入力：${missing.join('・')}`;
 
 // 発注者名から請負区分を決める（ProjectSettingsPage と LOGIOApp の両方で使う）
 const resolveContractTypeByClient = (clientName) => {
@@ -1913,6 +1999,7 @@ const PROJECT_INFO_COLUMN_LABELS = {
   additional_amount: '追加金額',
   billing_amount: '請求金額',
   invoice_month: '請求月',
+  billing_records: '請求の記録',
   status: 'ステータス',
   discharger: '排出事業者',
   transport_company: '運搬会社',
@@ -1977,6 +2064,9 @@ const REPORT_COLUMN_LABELS = {
 
 // 日報で、DBに欄がなければ外して保存してよい欄（それ以外が足りないときは保存失敗にする）
 const REPORT_DROPPABLE_COLUMNS = ['photo_urls', 'memo', 'updated_by', 'updated_at'];
+
+// project_info の保存で、DBに欄がなければ外してよい欄か（site_name と請求の記録は外さない）
+const canDropProjectColumn = (column) => column !== 'site_name' && column !== 'billing_records';
 
 // DBにない欄を外しながら保存し直す。canDrop が true の欄だけ外す。
 // 外した欄名の一覧を返す。欄の不足以外のエラー、外せない欄の不足はそのまま投げる
@@ -2098,6 +2188,110 @@ const isForecastFormChanged = (form, savedForm) =>
 // 保存した日（端末の日付で 'YYYY-MM-DD'）
 const forecastSavedDate = (d = new Date()) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+// ========== 請求の記録の入力欄（設定・編集の「工期・金額」の中） ==========
+// ブラウザ操作で入れやすいように、各欄に id を付けてある
+//   行：billing-行番号-kind（種類）／-month（請求月）／-amount（金額）／-memo（メモ）／-remove（消す）。行番号は 0 から
+//   足すボタン：billing-add-lump（一括）／-progress（出来高）／-final（残金）
+const BILLING_ADD_IDS = { 一括: 'lump', 出来高: 'progress', 残金: 'final' };
+// 金額の入力：数字だけ残す（円単位。全角の数字は半角に）
+const cleanBillingAmount = (text) => String(text ?? '').replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/[^\d]/g, '');
+const shownBillingAmount = (v) => { const n = billingAmountNumber(v); return Number.isFinite(n) ? n.toLocaleString('ja-JP') : String(v ?? ''); };
+function BillingRecordsCard({ projectInfo, setProjectInfo }) {
+  const rows = projectInfo.billingRecords || [];
+  const setRows = (fn) => setProjectInfo(prev => withBillingRows(prev, fn(prev.billingRecords || [])));
+  const setRow = (i, patch) => setRows(list => list.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  const estimate = (parseFloat(projectInfo.contractAmount) || 0) + (parseFloat(projectInfo.additionalAmount) || 0);
+  const count = k => rows.filter(r => r.kind === k).length;
+  const progressTotal = rows.filter(r => r.kind === '出来高').reduce((s, r) => s + billingRowAmount(r), 0);
+  const total = billingRowsTotal(rows);
+  const complete = billingIsComplete(rows);
+  const errors = validateBillingRows(rows, projectInfo.status, billingHadSavedRows(projectInfo));
+  const yen = (n) => `¥${formatCurrency(n)}`;
+  // 足せる種類（合わない組み合わせのボタンは押せなくする。保存の前にも確かめる）
+  const canAdd = { 一括: rows.length === 0, 出来高: count('一括') === 0, 残金: count('一括') === 0 && count('残金') === 0 };
+  const whyNot = { 一括: 'もう一括・出来高・残金の行があります', 出来高: '一括の行があります', 残金: count('残金') > 0 ? '残金の行はもうあります' : '一括の行があります' };
+  const addRow = (kind) => {
+    // 金額の初めの値：一括は見積＋追加、残金は見積＋追加から出来高の合計を引いた残り（0以下なら空）
+    const initial = kind === '一括' ? estimate : kind === '残金' ? estimate - progressTotal : 0;
+    setRows(list => [...list, { month: '', kind, amount: initial > 0 ? String(initial) : '', memo: '' }]);
+  };
+  const labelStyle = { display:'block', fontSize:9, fontWeight:700, color:'rgba(255,255,255,0.55)', letterSpacing:'.06em', marginBottom:4 };
+  const fieldStyle = { width:'100%', padding:'9px 8px', background:'rgba(17,24,39,0.42)', border:'1px solid rgba(255,255,255,0.12)', color:'#fff', borderRadius:8, fontSize:14, outline:'none', boxSizing:'border-box', fontFamily:'inherit', minWidth:0, maxWidth:'100%', WebkitAppearance:'none' };
+  const optionStyle = { background:'#fff', color:'#111' };
+  const hasErrors = errors.length > 0;
+  return (
+    <div id="billing-records" style={{ marginBottom:12, padding:'10px 10px 12px', borderRadius:10, background: hasErrors ? 'rgba(239, 68, 68, 0.06)' : 'rgba(255,255,255,0.04)', border: hasErrors ? '1px solid rgba(239,68,68,0.75)' : '1px solid rgba(255,255,255,0.08)' }}>
+      <div style={{ display:'flex', alignItems:'baseline', justifyContent:'space-between', gap:8, marginBottom:4, flexWrap:'wrap' }}>
+        <span style={{ fontSize:9, fontWeight:700, color:'rgba(255,255,255,0.55)', letterSpacing:'.06em' }}>請求の記録（税抜） / BILLING</span>
+        {rows.length > 0 && <span style={{ fontSize:14, fontWeight:800, color:'#fbbf24', fontFamily:'monospace', fontVariantNumeric:'tabular-nums' }}>合計 {yen(total)}</span>}
+      </div>
+      <div style={{ fontSize:9, lineHeight:1.6, color:'rgba(255,255,255,0.4)', marginBottom:8 }}>
+        {BILLING_KINDS.map(k => <span key={k} style={{ display:'inline-block', marginRight:8 }}>{k}＝{BILLING_KIND_NOTES[k]}</span>)}
+      </div>
+      {rows.map((r, i) => (
+        <div key={i} data-billing-row={i} style={{ padding:'8px', borderRadius:9, background:'rgba(0,0,0,0.18)', border:'1px solid rgba(255,255,255,0.08)', marginBottom:6 }}>
+          <div style={{ display:'grid', gridTemplateColumns:'minmax(0,1fr) minmax(0,1.2fr) 34px', gap:6, marginBottom:6, alignItems:'end' }}>
+            <div style={{ minWidth:0 }}>
+              <label htmlFor={`billing-${i}-kind`} style={labelStyle}>{i + 1}. 種類</label>
+              <select id={`billing-${i}-kind`} value={r.kind} onChange={e => setRow(i, { kind: e.target.value })} style={fieldStyle}>
+                {!BILLING_KINDS.includes(r.kind) && <option value={r.kind} style={optionStyle}>{r.kind || '選んでください'}</option>}
+                {BILLING_KINDS.map(k => <option key={k} value={k} style={optionStyle}>{k}</option>)}
+              </select>
+            </div>
+            <div style={{ minWidth:0 }}>
+              <label htmlFor={`billing-${i}-month`} style={labelStyle}>請求月</label>
+              <select id={`billing-${i}-month`} value={r.month} onChange={e => setRow(i, { month: e.target.value })}
+                style={{ ...fieldStyle, border: isMonthText(r.month) ? fieldStyle.border : '1px solid rgba(239,68,68,0.9)' }}>
+                <option value="" style={optionStyle}>選んでください</option>
+                {buildInvoiceMonthOptions(r.month).map(v => <option key={v} value={v} style={optionStyle}>{formatInvoiceMonth(v)}</option>)}
+              </select>
+            </div>
+            <button type="button" id={`billing-${i}-remove`} aria-label={`${i + 1}行目を消す`} onClick={() => setRows(list => list.filter((_, j) => j !== i))}
+              style={{ width:34, height:38, borderRadius:8, border:'1px solid rgba(239,68,68,0.25)', cursor:'pointer', background:'rgba(239,68,68,0.1)', color:'#f87171', fontSize:13, fontWeight:700 }}>✕</button>
+          </div>
+          <div style={{ display:'grid', gridTemplateColumns:'minmax(0,1.1fr) minmax(0,1fr)', gap:6, alignItems:'end' }}>
+            <div style={{ minWidth:0 }}>
+              <label htmlFor={`billing-${i}-amount`} style={labelStyle}>金額（税抜）</label>
+              <input id={`billing-${i}-amount`} type="text" inputMode="numeric" autoComplete="off" value={shownBillingAmount(r.amount)} placeholder="0"
+                onChange={e => setRow(i, { amount: cleanBillingAmount(e.target.value) })}
+                style={{ ...fieldStyle, fontFamily:'monospace', fontWeight:700, color:'#fbbf24', border: billingAmountNumber(r.amount) > 0 ? fieldStyle.border : '1px solid rgba(239,68,68,0.9)' }} />
+            </div>
+            <div style={{ minWidth:0 }}>
+              <label htmlFor={`billing-${i}-memo`} style={labelStyle}>メモ</label>
+              <input id={`billing-${i}-memo`} type="text" autoComplete="off" value={r.memo} placeholder={r.kind === '出来高' ? '例）1回目 40%' : ''}
+                onChange={e => setRow(i, { memo: e.target.value })} style={fieldStyle} />
+            </div>
+          </div>
+        </div>
+      ))}
+      <div style={{ display:'grid', gridTemplateColumns:'repeat(3, minmax(0,1fr))', gap:5, marginTop: rows.length ? 4 : 0 }}>
+        {BILLING_KINDS.map(k => (
+          <button key={k} type="button" id={`billing-add-${BILLING_ADD_IDS[k]}`} disabled={!canAdd[k]} title={canAdd[k] ? `${k}の行を足す` : whyNot[k]} onClick={() => addRow(k)}
+            style={{ padding:'9px 2px', borderRadius:8, border:`1px solid ${canAdd[k] ? 'rgba(251,191,36,0.45)' : 'rgba(255,255,255,0.06)'}`, background: canAdd[k] ? 'rgba(251,191,36,0.1)' : 'rgba(255,255,255,0.02)', color: canAdd[k] ? '#fbbf24' : 'rgba(255,255,255,0.25)', fontSize:11, fontWeight:700, cursor: canAdd[k] ? 'pointer' : 'not-allowed', fontFamily:'inherit', whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>＋ {k}</button>
+        ))}
+      </div>
+      {hasErrors && (
+        <div id="billing-errors" style={{ marginTop:8, fontSize:11, lineHeight:1.6, color:'#fca5a5' }}>
+          {errors.map((e, i) => <div key={i}>・{e}</div>)}
+        </div>
+      )}
+      <div id="billing-state" style={{ marginTop:8, fontSize:10, lineHeight:1.6, color:'rgba(255,255,255,0.6)' }}>
+        {rows.length === 0 && projectInfo.billingLegacyNoMonth
+          ? <span style={{ color:'#fbbf24' }}>古い請求金額 {yen(Number(projectInfo.billingLegacyNoMonth) || 0)} は、請求月が無いため請求の記録に入っていません。請求月と金額が決まったら「＋ 一括」で入れてください。</span>
+          : rows.length === 0
+            ? (projectInfo.status === '完了' ? '完了済みの現場ですが、請求の記録がありません（このまま保存できます）。' : 'まだ請求の記録はありません。請求したら行を足してください。')
+            : hasErrors
+              ? '赤い字の所を直してから保存してください。'
+            : complete
+              ? `請求が出そろっています（合計 ${yen(total)}）。`
+              : `出来高の途中です（ここまで ${yen(total)}）。残金を入れるまで、現場の画面の工事売上は見積＋追加（${yen(estimate)}）の仮の数字で出ます。`}
+      </div>
+      <div style={{ marginTop:6, fontSize:10, lineHeight:1.5, color:'#fca5a5' }}>※ 完了にするには、請求の記録に「一括」か「残金」の行が要ります。</div>
+      <div style={{ marginTop:2, fontSize:10, lineHeight:1.5, color:'rgba(255,255,255,0.45)' }}>※ 値引きや訂正は、その行の金額を打ち直してください。</div>
+    </div>
+  );
+}
 
 // 入力欄のまとまり。たたんでおき、押すと開く
 // ブラウザ操作で入れやすいように、各欄に id と name（forecast-○○）を付けてある。欄は開くボタン（forecast-toggle）を押すと出る
@@ -3320,6 +3514,23 @@ function pasteManifest(m, where, ctx, errors, newNames) {
   }
   return out;
 }
+// 貼った請求の記録 → 画面の行。形が違えば errors に書いて undefined（中身の決まりは validateBillingRows で確かめる）
+function pasteBillingRecords(v, where, errors) {
+  if (!Array.isArray(v)) { errors.push(`${where}の請求の記録（billingRecords）：[ ] で書いてください（全部消すときは []）`); return undefined; }
+  const rows = v.map((r, i) => {
+    const w = `${where}の請求の記録 ${i + 1}行目`;
+    if (!isPlainObject(r)) { errors.push(`${w}：{ } で書いてください`); return null; }
+    const before = errors.length;
+    checkKeys(r, ['month', 'kind', 'amount', 'memo'], w, errors);
+    if (typeof r.month !== 'string' || !isMonthText(r.month)) errors.push(`${w}の請求月（month）${showVal(r.month)}：「2026-11」の形で書いてください`);
+    if (!BILLING_KINDS.includes(r.kind)) errors.push(`${w}の種類（kind）${showVal(r.kind)}：「${BILLING_KINDS.join('」「')}」のどれかにしてください`);
+    if (!isNum(r.amount)) errors.push(`${w}の金額（amount）${showVal(r.amount)}：数で書いてください（税抜・円）`);
+    if (r.memo != null && typeof r.memo !== 'string') errors.push(`${w}のメモ（memo）${showVal(r.memo)}：文字で書いてください`);
+    if (errors.length > before) return null;
+    return { month: r.month.trim(), kind: r.kind, amount: String(r.amount), memo: (r.memo || '').trim() };
+  });
+  return rows.some(x => !x) ? undefined : rows;
+}
 async function prepareProjectPaste(value, selectedSite) {
   const errors = [];
   checkKeys(value, ['version', 'projects'], 'いちばん外側', errors);
@@ -3333,8 +3544,8 @@ async function prepareProjectPaste(value, selectedSite) {
     let where = `案件 ${k + 1}件目`;
     if (!isPlainObject(p)) { errors.push(`${where}：{ } で書いてください`); return; }
     const before = errors.length;
-    Object.keys(PROJECT_LOCKED_KEYS).forEach(key => { if (key in p) errors.push(`${where}：${PROJECT_LOCKED_KEYS[key]}（${key}）は貼り付けでは変えられません（画面で変えてください）`); });
-    checkKeys(p, ['mode', 'projectNumber', 'projectName', ...Object.keys(PROJECT_FIELD_COLUMNS), 'manifest', ...Object.keys(PROJECT_LOCKED_KEYS)], where, errors);
+    Object.keys(PROJECT_LOCKED_KEYS).forEach(key => { if (key in p) errors.push(`${where}：${PROJECT_LOCKED_KEYS[key]}（${key}）は貼り付けでは変えられません（${key === 'status' ? '画面で変えてください' : '請求の記録（billingRecords）で入れてください'}）`); });
+    checkKeys(p, ['mode', 'projectNumber', 'projectName', ...Object.keys(PROJECT_FIELD_COLUMNS), 'manifest', 'billingRecords', ...Object.keys(PROJECT_LOCKED_KEYS)], where, errors);
     let base, siteName;
     if (p.mode === 'new') {
       siteName = String(p.projectName ?? '').trim();
@@ -3378,12 +3589,25 @@ async function prepareProjectPaste(value, selectedSite) {
         info[field] = v;
       });
     }
+    // 請求の記録（書いたときは丸ごと差し替える。画面の「保存」と同じ確かめをする）
+    if ('billingRecords' in p) {
+      const rows = pasteBillingRecords(p.billingRecords, where, errors);
+      if (rows) {
+        const rowErrors = validateBillingRows(rows, info.status, info.billingRecords.length > 0);
+        rowErrors.forEach(e => errors.push(`${where}の請求の記録（billingRecords）：${e}`));
+        if (!rowErrors.length && billingRowsKey(rows) !== billingRowsKey(info.billingRecords)) {
+          written.push('billingRecords');
+          changes.push(`請求の記録：${billingRowsText(info.billingRecords)} → ${billingRowsText(rows)}`);
+          Object.assign(info, withBillingRows(info, rows));
+        }
+      }
+    }
     if (errors.length > before) return;
     rowNew.forEach(n => newNames.add(n));
     const isOpen = !!selectedSite && selectedSite === siteName && p.mode === 'update';
     const md = s => (s ? pasteMD(s) : '未定');
     const summary = p.mode === 'new'
-      ? `新規：${siteName}／${cleanClientName(info.client) || '発注者なし'}／${md(info.startDate)}〜${md(info.endDate)}／${pasteYen(info.contractAmount)}／責任者 ${info.siteManager || 'なし'}／マニ ${(info.manifestRows || []).filter(r => r.disposal || r.transport).length}行 ${(info.manifestRows || []).reduce((s, r) => s + (parseFloat(r.count) || 0), 0)}枚`
+      ? `新規：${siteName}／${cleanClientName(info.client) || '発注者なし'}／${md(info.startDate)}〜${md(info.endDate)}／${pasteYen(info.contractAmount)}／責任者 ${info.siteManager || 'なし'}／マニ ${(info.manifestRows || []).filter(r => r.disposal || r.transport).length}行 ${(info.manifestRows || []).reduce((s, r) => s + (parseFloat(r.count) || 0), 0)}枚${written.includes('billingRecords') ? `／請求の記録 ${billingRowsText(info.billingRecords)}` : ''}`
       : changes.length ? `更新 ${base.projectNumber} ${siteName}\n  ・${changes.join('\n  ・')}${isOpen ? '\n  （今開いている現場です。保存すると編集フォームを読み直すので、フォームで保存していない変更は消えます）' : ''}` : `更新 ${base.projectNumber} ${siteName}：変更なし（保存しません）`;
     items.push({ mode: p.mode, siteName, projectNumber: base.projectNumber, info, written, noChange: p.mode === 'update' && changes.length === 0, summary, label: p.mode === 'new' ? `新規 ${siteName}` : `${base.projectNumber} ${siteName}` });
   });
@@ -3395,9 +3619,10 @@ async function prepareProjectPaste(value, selectedSite) {
 const projectPasteColumns = (it) => {
   const ct = contractTypeToWrite(it.info);
   const all = projectInfoToColumns(it.info, it.siteName, ct.value);
-  if (it.mode === 'new') { all.invoice_month = null; if (!ct.write) delete all.contract_type; return all; }
+  if (it.mode === 'new') { all.invoice_month = null; if (!ct.write) delete all.contract_type; if (it.written.includes('billingRecords')) Object.assign(all, billingColumns(it.info.billingRecords)); return all; }
   const cols = { site_name: it.siteName };
   it.written.forEach(key => {
+    if (key === 'billingRecords') { Object.assign(cols, billingColumns(it.info.billingRecords)); return; } // 請求の記録と、古い欄（出そろっていなければ null）
     const names = key.startsWith('manifest.') ? MANIFEST_FIELDS[key.slice(9)][1] : PROJECT_FIELD_COLUMNS[key];
     names.forEach(c => { cols[c] = all[c]; });
   });
@@ -3419,12 +3644,12 @@ async function saveProjectPaste(prep) {
         it.info = { ...it.info, projectNumber: created.projectNumber };
         it.projectNumber = created.projectNumber;
         try {
-          await saveDroppingMissingColumns(projectPasteColumns(it), payload => sb('project_info').upsert(payload, 'site_name'), c => c !== 'site_name');
+          await saveDroppingMissingColumns(projectPasteColumns(it), payload => sb('project_info').upsert(payload, 'site_name'), canDropProjectColumn);
           await sb('sites').update({ project_number: created.projectNumber, status: '着工前・進行中' }, `name=eq.${encodeURIComponent(it.siteName)}`);
         } catch (e) { throw new Error(`現場は ${created.projectNumber} で登録しましたが、項目の保存に失敗しました（${e?.message || e}）。"mode": "update" と工事番号 ${created.projectNumber} で貼り直してください`); }
         saved.push(`新規 ${created.projectNumber} ${it.siteName}`);
       } else {
-        await saveDroppingMissingColumns(projectPasteColumns(it), payload => sb('project_info').upsert(payload, 'site_name'), c => c !== 'site_name');
+        await saveDroppingMissingColumns(projectPasteColumns(it), payload => sb('project_info').upsert(payload, 'site_name'), canDropProjectColumn);
         saved.push(`更新 ${it.projectNumber} ${it.siteName}`);
       }
     } catch (e) { failed.push(`${it.label}：${e?.message || e}`); stop = true; }
@@ -3434,7 +3659,13 @@ async function saveProjectPaste(prep) {
 
 // ---------- 現場経費（直接原価）の貼り付け ----------
 // 直接原価の行（設定・編集の「直接原価」の追加と同じ形）
-const makeMiscItemRow = (name, days, amt, kubun) => ({ name, days: days ? parseInt(days) : null, amount: parseFloat(amt) || 0, kubun });
+// month＝計上月 'YYYY-MM'（この原価をどの月の請求に入れるか）。空なら書かない（計上月なし＝最後の請求に入れる）
+const makeMiscItemRow = (name, days, amt, kubun, month = '') => ({ name, days: days ? parseInt(days) : null, amount: parseFloat(amt) || 0, kubun, ...(isMonthText(month) ? { month: String(month).trim() } : {}) });
+// 直接原価の行の計上月を変える（空にしたら month を消す）
+const withMiscMonth = (item, month) => {
+  const { month: _old, ...rest } = item || {};
+  return isMonthText(month) ? { ...rest, month: String(month).trim() } : rest;
+};
 async function prepareMiscPaste(value, selectedSite) {
   const errors = [];
   checkKeys(value, ['version', 'projectNumber', 'mode', 'items'], 'いちばん外側', errors);
@@ -3446,13 +3677,14 @@ async function prepareMiscPaste(value, selectedSite) {
   const rows = value.items.map((p, i) => {
     const w = `現場経費 items ${i + 1}行目`;
     if (!isPlainObject(p)) { errors.push(`${w}：{ } で書いてください`); return null; }
-    checkKeys(p, ['name', 'days', 'amount', 'kubun'], w, errors);
+    checkKeys(p, ['name', 'days', 'amount', 'kubun', 'month'], w, errors);
     const name = String(p.name ?? '').trim();
     if (!name) errors.push(`${w}：費用名（name）を書いてください`);
     if (p.days != null && p.days !== '' && !(Number.isInteger(p.days) && p.days >= 0)) errors.push(`${w}の日数${showVal(p.days)}：0 以上の整数か null にしてください`);
     if (!isNum(p.amount)) errors.push(`${w}の金額${showVal(p.amount)}：数で書いてください`);
     if (p.kubun != null && p.kubun !== '' && !COST_KUBUN.includes(p.kubun)) errors.push(`${w}の区分${showVal(p.kubun)}：「${COST_KUBUN.join('」「')}」か空にしてください`);
-    return name && isNum(p.amount) ? makeMiscItemRow(name, p.days ? String(p.days) : '', String(p.amount), COST_KUBUN.includes(p.kubun) ? p.kubun : guessCostKubun(name)) : null;
+    if (p.month != null && p.month !== '' && !(typeof p.month === 'string' && isMonthText(p.month))) errors.push(`${w}の計上月（month）${showVal(p.month)}：「2026-11」の形か、空か null にしてください`);
+    return name && isNum(p.amount) ? makeMiscItemRow(name, p.days ? String(p.days) : '', String(p.amount), COST_KUBUN.includes(p.kubun) ? p.kubun : guessCostKubun(name), typeof p.month === 'string' ? p.month : '') : null;
   });
   if (errors.length) return { ok: false, errors };
   const info = projectInfoFromRow(pi, pi.site_name);
@@ -3462,7 +3694,7 @@ async function prepareMiscPaste(value, selectedSite) {
   const a = sumOf(old), b = sumOf(next), diff = b - a;
   const isOpen = !!selectedSite && selectedSite === pi.site_name;
   const lines = [`${pi.project_number} ${pi.site_name}（${value.mode === 'append' ? '足す' : '丸ごと差し替え'}）：${old.length}行 → ${next.length}行／直接原価 合計 ${pasteYen(a)} → ${pasteYen(b)}（${diff >= 0 ? '+' : '−'}${pasteYen(Math.abs(diff))}）`,
-    ...rows.map(x => `  ・${x.name}${x.days ? ` ${x.days}日` : ''} ${pasteYen(x.amount)}（${x.kubun}）`),
+    ...rows.map(x => `  ・${x.name}${x.days ? ` ${x.days}日` : ''} ${pasteYen(x.amount)}（${x.kubun}）${x.month ? ` 計上 ${formatInvoiceMonth(x.month)}` : ' 計上月なし'}`),
     ...(isOpen ? ['  （今開いている現場です。保存すると編集フォームを読み直すので、フォームで保存していない変更は消えます）'] : [])];
   return { ok: true, items: [{ siteName: pi.site_name, projectNumber: pi.project_number, next }], head: `${pi.project_number} ${pi.site_name}`, lines, newNames: [], siteNames: [pi.site_name] };
 }
@@ -3475,6 +3707,10 @@ async function saveMiscPaste(prep) {
 }
 
 // ---------- 書き出し ----------
+// 直接原価の行（month＝計上月。無ければ空の文字）
+const exportMiscItems = (items) => (items || []).map(m => ({ name: m.name, days: m.days ?? null, amount: m.amount ?? 0, kubun: costKubunOf(m), month: isMonthText(m.month) ? m.month : '' }));
+// 請求の記録の状態（書き出しの _ref 用）
+const billingStatusText = (rows) => ((rows || []).length === 0 ? 'なし' : billingIsComplete(rows) ? '出そろい' : '出来高の途中');
 async function runExport(text, unitPricesByVendor) {
   const parsed = parsePasteRequest(text);
   if (!parsed.ok) return parsed;
@@ -3525,9 +3761,9 @@ async function runExport(text, unitPricesByVendor) {
     const money = calcSiteMoney(reports.map(reportFromRow), info);
     return { ok: true, json: {
       version: PASTE_VERSION, type: 'project', exportedAt,
-      project: { mode: 'update', projectNumber: pi.project_number, ...exportProjectFields(info),
-        _ref: { projectName: pi.site_name, status: info.status, billingAmount: info.billingAmount === '' ? null : Number(info.billingAmount), invoiceMonth: info.invoiceMonth || '', forecast: info.forecast ?? null, hasCostMemo: info.costMemo != null, hasAnswerCheck: info.answerCheck != null, transferCost: Number(info.transferCost) || 0, leaseCost: Number(info.leaseCost) || 0, materialsCost: Number(info.materialsCost) || 0, revenue: money.revenue, cost: money.cost, grossProfit: money.grossProfit } },
-      miscItems: (info.miscItems || []).map(m => ({ name: m.name, days: m.days ?? null, amount: m.amount ?? 0, kubun: costKubunOf(m) })),
+      project: { mode: 'update', projectNumber: pi.project_number, ...exportProjectFields(info), billingRecords: billingRowsToDb(info.billingRecords),
+        _ref: { projectName: pi.site_name, status: info.status, billingStatus: billingStatusText(info.billingRecords), billingRecordsSaved: Array.isArray(pi.billing_records), billingLegacyNoMonth: info.billingLegacyNoMonth ? Number(info.billingLegacyNoMonth) : null, billingAmount: info.billingAmount === '' ? null : Number(info.billingAmount), invoiceMonth: info.invoiceMonth || '', forecast: info.forecast ?? null, hasCostMemo: info.costMemo != null, hasAnswerCheck: info.answerCheck != null, transferCost: Number(info.transferCost) || 0, leaseCost: Number(info.leaseCost) || 0, materialsCost: Number(info.materialsCost) || 0, revenue: money.revenue, cost: money.cost, grossProfit: money.grossProfit } },
+      miscItems: exportMiscItems(info.miscItems),
       reports: reports.map(r => exportReport(r, pi.project_number)),
     } };
   }
@@ -3537,7 +3773,7 @@ async function runExport(text, unitPricesByVendor) {
   const names = [...new Set(inMonth.map(r => r.site_name))];
   const sites = names.map(name => {
     const { info } = siteSummary(name);
-    return { projectNumber: numberOf(name), projectName: name, status: info.status, miscItems: (info.miscItems || []).map(m => ({ name: m.name, days: m.days ?? null, amount: m.amount ?? 0, kubun: costKubunOf(m) })),
+    return { projectNumber: numberOf(name), projectName: name, status: info.status, miscItems: exportMiscItems(info.miscItems),
       reports: inMonth.filter(r => r.site_name === name).sort((a, b) => String(a.date).localeCompare(String(b.date))).map(r => exportReport(r, numberOf(name))) };
   }).sort((a, b) => String(a.projectNumber).localeCompare(String(b.projectNumber)));
   return { ok: true, json: { version: PASTE_VERSION, type: 'month', month: q.month, exportedAt, siteCount: sites.length, reportCount: inMonth.length, sites } };
@@ -4211,33 +4447,7 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                           placeholder="5,000,000"
                           style={{width:'100%',padding:'10px',background:'rgba(0,0,0,0.25)',border:'1px solid rgba(255,255,255,0.05)',color:'#fff',borderRadius:8,fontSize:14,outline:'none',boxSizing:'border-box',fontFamily:'monospace'}}/>
                       </div>
-                        <div style={{marginBottom:12, padding:'10px 10px 12px', borderRadius:10, background: parseNumericValue(projectInfo.billingAmount) <= 0 ? 'rgba(239, 68, 68, 0.06)' : 'rgba(255,255,255,0.04)', border: parseNumericValue(projectInfo.billingAmount) <= 0 ? '1px solid rgba(239,68,68,0.75)' : '1px solid rgba(255,255,255,0.08)', boxShadow: parseNumericValue(projectInfo.billingAmount) <= 0 ? '0 0 0 1px rgba(239,68,68,0.25)' : 'none' }}>
-                        <label style={{display:'block',fontSize:9,fontWeight:700,color: parseNumericValue(projectInfo.billingAmount) <= 0 ? '#fca5a5' : 'rgba(255,255,255,0.55)',textTransform:'uppercase',letterSpacing:'.06em',marginBottom:5}}>請求金額 / BILLING AMOUNT</label>
-                        <input type="text" inputMode="numeric"
-                          value={formatNumericInput(projectInfo.billingAmount)}
-                          onChange={e=>setProjectInfo({...projectInfo, billingAmount: e.target.value.replace(/[^\d.]/g, '')})}
-                          placeholder="0"
-                          style={{width:'100%',padding:'10px',background:'rgba(17,24,39,0.42)',border: parseNumericValue(projectInfo.billingAmount) <= 0 ? '1px solid rgba(239,68,68,0.9)' : '1px solid rgba(255,255,255,0.12)',color:'#fbbf24',borderRadius:8,fontSize:14,outline:'none',boxSizing:'border-box',fontFamily:'monospace',fontWeight:700,boxShadow: parseNumericValue(projectInfo.billingAmount) <= 0 ? 'inset 0 0 0 1px rgba(239,68,68,0.2)' : 'none'}}/>
-                          <div style={{marginTop:8,fontSize:10, lineHeight:1.5, color:'#fca5a5'}}>※ 請求金額と請求月を入力しないとステータスを「完了」に移行できません。</div>
-                      </div>
-                        {/* 請求月（'YYYY-MM'。未入力は空文字）。未入力の間は、請求金額の欄と同じ赤い枠を付ける */}
-                        {(() => {
-                          const missing = !normalizeInvoiceMonth(projectInfo.invoiceMonth);
-                          return (
-                            <div style={{marginBottom:12, padding:'10px 10px 12px', borderRadius:10, background: missing ? 'rgba(239, 68, 68, 0.06)' : 'rgba(255,255,255,0.04)', border: missing ? '1px solid rgba(239,68,68,0.75)' : '1px solid rgba(255,255,255,0.08)', boxShadow: missing ? '0 0 0 1px rgba(239,68,68,0.25)' : 'none' }}>
-                              <div style={{display:'flex',alignItems:'baseline',gap:8,marginBottom:5}}>
-                                <label style={{fontSize:9,fontWeight:700,color: missing ? '#fca5a5' : 'rgba(255,255,255,0.55)',textTransform:'uppercase',letterSpacing:'.06em'}}>請求月 / INVOICE MONTH</label>
-                                <span style={{fontSize:9,color:'rgba(255,255,255,0.4)'}}>請求書の発行月か締めの月</span>
-                              </div>
-                              <select value={normalizeInvoiceMonth(projectInfo.invoiceMonth)} onChange={e=>setProjectInfo({...projectInfo, invoiceMonth: e.target.value})}
-                                style={{width:'100%',padding:'10px',background:'rgba(17,24,39,0.42)',border: missing ? '1px solid rgba(239,68,68,0.9)' : '1px solid rgba(255,255,255,0.12)',color:'#fff',borderRadius:8,fontSize:14,outline:'none',boxSizing:'border-box',maxWidth:'100%',fontFamily:'inherit',WebkitAppearance:'none',boxShadow: missing ? 'inset 0 0 0 1px rgba(239,68,68,0.2)' : 'none'}}>
-                                <option value="" style={{background:'#fff',color:'#111'}}>未入力</option>
-                                {buildInvoiceMonthOptions(projectInfo.invoiceMonth).map(v => <option key={v} value={v} style={{background:'#fff',color:'#111'}}>{formatInvoiceMonth(v)}</option>)}
-                              </select>
-                            </div>
-                          );
-                        })()}
-                        <div>
+                        <div style={{marginBottom:12}}>
                         <label style={{display:'block',fontSize:9,fontWeight:700,color:'rgba(255,255,255,0.55)',textTransform:'uppercase',letterSpacing:'.06em',marginBottom:5}}>追加金額（税抜） / ADDITIONAL</label>
                         <input type="text" inputMode="numeric"
                           value={projectInfo.additionalAmount ? Number(String(projectInfo.additionalAmount).replace(/,/g,'')).toLocaleString() : ''}
@@ -4245,6 +4455,8 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                           placeholder="0"
                           style={{width:'100%',padding:'10px',background:'rgba(0,0,0,0.25)',border:'1px solid rgba(255,255,255,0.05)',color:'#fff',borderRadius:8,fontSize:14,outline:'none',boxSizing:'border-box',fontFamily:'monospace'}}/>
                       </div>
+                        {/* 請求の記録（project_info.billing_records）。完了にするには「一括」か「残金」の行が要る */}
+                        <BillingRecordsCard projectInfo={projectInfo} setProjectInfo={setProjectInfo} />
                         </div>
                         {/* ★ 基本情報カード閉じ */}
 
@@ -4295,7 +4507,8 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                             [...(projectInfo.siteExpenseItems||[]), ...(projectInfo.sgaItems||[])];
                           // onKubun があれば、行に区分の札を付ける（押すと 自社→外注→その他外注 と切り替わる）。
                           // 紹介元の現場の紹介元の行は、区分より先に紹介元として数えるので、発注者名の札（押せない）にする
-                          const renderItems=(items,delFn,color,border,onKubun)=>items.map((item,i)=>(
+                          // onMonth があれば、行に計上月の選択欄を付ける（空＝計上月なし。最後の請求に入れる）
+                          const renderItems=(items,delFn,color,border,onKubun,onMonth)=>items.map((item,i)=>(
                             <div key={i} style={{display:'flex',alignItems:'center',gap:8,padding:'9px 10px',borderRadius:9,marginBottom:5,background:'#3F3F3F',border:'1px solid rgba(255,255,255,0.08)'}}>
                               <div style={{width:34,height:34,borderRadius:8,background:'rgba(255,255,255,0.1)',color,display:'flex',alignItems:'center',justifyContent:'center',fontSize:9,fontWeight:900,flexShrink:0,border:`1px solid ${border}`}}>{item.name.slice(0,3)}</div>
                               <div style={{flex:1,minWidth:0}}>
@@ -4305,6 +4518,13 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                                   {onKubun && (isIntroFeeItem(item.name, projectInfo.client)
                                     ? <CostKubunTag kubun="自社" label={cleanClientName(projectInfo.client)} />
                                     : <CostKubunTag kubun={costKubunOf(item)} onClick={()=>onKubun(i, COST_KUBUN[(COST_KUBUN.indexOf(costKubunOf(item))+1)%COST_KUBUN.length])} />)}
+                                  {onMonth && (
+                                    <select id={`misc-${i}-month`} aria-label="計上月" value={isMonthText(item.month)?item.month:''} onChange={e=>onMonth(i,e.target.value)}
+                                      style={{padding:'2px 4px',borderRadius:6,border:`1px solid ${isMonthText(item.month)?'rgba(255,255,255,0.18)':'rgba(255,255,255,0.08)'}`,background:'rgba(17,24,39,0.42)',color:isMonthText(item.month)?'#fff':'rgba(255,255,255,0.45)',fontSize:10,fontFamily:'inherit',outline:'none',maxWidth:'100%',WebkitAppearance:'none'}}>
+                                      <option value="" style={{background:'#fff',color:'#111'}}>計上月なし</option>
+                                      {buildInvoiceMonthOptions(item.month).map(v=><option key={v} value={v} style={{background:'#fff',color:'#111'}}>計上 {formatInvoiceMonth(v)}</option>)}
+                                    </select>
+                                  )}
                                 </div>
                               </div>
                               <div style={{fontSize:12,fontWeight:700,color:'#fbbf24',fontVariantNumeric:'tabular-nums',whiteSpace:'nowrap'}}>¥{formatCurrency(item.amount)}</div>
@@ -4335,7 +4555,16 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                                 </div>
                                 {/* 区分（自社／外注／その他外注）。既定は名前から自動 */}
                                 <CostKubunPicker id={`${key}-kubun`} name={name} value={projectInfo[`_${key}Kubun`]||''} onChange={k=>setProjectInfo({...projectInfo,[`_${key}Kubun`]:k})} />
-                                <button disabled={!name} onClick={()=>addFn(name,days,amt,projectInfo[`_${key}Kubun`]||guessCostKubun(name))}
+                                {/* 計上月（この原価をどの月の請求に入れるか）。初めは入力した日の月 */}
+                                <div style={{marginBottom:8}}>
+                                  <label htmlFor={`${key}-month`} style={{display:'block',fontSize:9,fontWeight:700,color:'rgba(255,255,255,0.45)',letterSpacing:'.07em',marginBottom:4}}>計上月 <span style={{fontWeight:400,color:'rgba(255,255,255,0.3)'}}>(どの月の請求に入れる原価か)</span></label>
+                                  <select id={`${key}-month`} value={projectInfo[`_${key}Month`] ?? monthOfDate()} onChange={e=>setProjectInfo({...projectInfo,[`_${key}Month`]:e.target.value})}
+                                    style={{width:'100%',padding:'10px',background:'rgba(255,255,255,0.08)',border:'none',color:'#fff',borderRadius:8,fontSize:14,outline:'none',boxSizing:'border-box',fontFamily:'inherit',maxWidth:'100%',WebkitAppearance:'none'}}>
+                                    <option value="" style={{background:'#fff',color:'#111'}}>計上月なし（最後の請求に入れる）</option>
+                                    {buildInvoiceMonthOptions(projectInfo[`_${key}Month`] ?? monthOfDate()).map(v=><option key={v} value={v} style={{background:'#fff',color:'#111'}}>{formatInvoiceMonth(v)}</option>)}
+                                  </select>
+                                </div>
+                                <button disabled={!name} onClick={()=>addFn(name,days,amt,projectInfo[`_${key}Kubun`]||guessCostKubun(name),projectInfo[`_${key}Month`] ?? monthOfDate())}
                                   style={{width:'100%',padding:'11px',borderRadius:9,border:'none',background:!name?'rgba(255,255,255,0.04)':grad,color:!name?'#374151':'white',fontSize:13,fontWeight:700,cursor:!name?'not-allowed':'pointer',fontFamily:'inherit',opacity:!name?0.4:1}}>
                                   ＋ 追加
                                 </button>
@@ -4346,9 +4575,10 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                             <div style={{marginBottom:16}}>
                               {/* リース・機材・資材・経費等のみ */}
                               {renderItems(miscItems,(i)=>setProjectInfo({...projectInfo,miscItems:miscItems.filter((_,j)=>j!==i)}),'#a855f7','rgba(168,85,247,0.12)',
-                                (i,kubun)=>setProjectInfo({...projectInfo,miscItems:miscItems.map((it,j)=>j===i?{...it,kubun}:it)}))}
+                                (i,kubun)=>setProjectInfo({...projectInfo,miscItems:miscItems.map((it,j)=>j===i?{...it,kubun}:it)}),
+                                (i,month)=>setProjectInfo({...projectInfo,miscItems:miscItems.map((it,j)=>j===i?withMiscMonth(it,month):it)}))}
                               {miscItems.length>0&&<div style={{display:'flex',justifyContent:'flex-end',gap:8,padding:'4px 4px',borderTop:'1px solid rgba(168,85,247,0.1)',marginBottom:2}}><span style={{fontSize:10,color:'rgba(255,255,255,0.45)',fontFamily:'monospace'}}>小計</span><span style={{fontSize:14,fontWeight:800,color:'#a855f7',fontVariantNumeric:'tabular-nums'}}>¥{formatCurrency(miscItems.reduce((s,i)=>s+(parseFloat(i.amount)||0),0))}</span></div>}
-                              {renderForm('misc',MISC_QUICK,'#a855f7','linear-gradient(135deg,#7c3aed,#a855f7)',(name,days,amt,kubun)=>{const ni=makeMiscItemRow(name,days,amt,kubun);setProjectInfo({...projectInfo,miscItems:[...miscItems,ni],_miscName:'',_miscDays:'',_miscAmt:'',_miscKubun:''});})}
+                              {renderForm('misc',MISC_QUICK,'#a855f7','linear-gradient(135deg,#7c3aed,#a855f7)',(name,days,amt,kubun,month)=>{const ni=makeMiscItemRow(name,days,amt,kubun,month);setProjectInfo({...projectInfo,miscItems:[...miscItems,ni],_miscName:'',_miscDays:'',_miscAmt:'',_miscKubun:'',_miscMonth:undefined});})}
                               <div style={{marginTop:12,padding:'12px 14px',borderRadius:10,background:'#3F3F3F',border:'1px solid rgba(255,255,255,0.08)'}}>
                                 <div style={{fontSize:9,fontWeight:700,color:'rgba(255,255,255,0.45)',textTransform:'uppercase',letterSpacing:'.08em',marginBottom:8,fontFamily:'monospace'}}>コストサマリー</div>
                                 <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'5px 0',borderBottom:'1px solid rgba(255,255,255,0.04)'}}>
@@ -4363,17 +4593,19 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                             </div>
                           );
                         })()}
-                                                                        <div style={{ marginBottom:16, padding:'10px 10px 12px', borderRadius:10, background: (projectInfo.status !== '完了' && parseNumericValue(projectInfo.billingAmount) <= 0) ? 'rgba(239, 68, 68, 0.06)' : 'rgba(255,255,255,0.04)', border: (projectInfo.status !== '完了' && parseNumericValue(projectInfo.billingAmount) <= 0) ? '1px solid rgba(239,68,68,0.75)' : '1px solid rgba(255,255,255,0.08)', boxShadow: (projectInfo.status !== '完了' && parseNumericValue(projectInfo.billingAmount) <= 0) ? '0 0 0 1px rgba(239,68,68,0.25)' : 'none' }}>
-                                  <label style={{display:'block',fontSize:9,fontWeight:700,color: (projectInfo.status !== '完了' && parseNumericValue(projectInfo.billingAmount) <= 0) ? '#fca5a5' : 'rgba(255,255,255,0.55)',textTransform:'uppercase',letterSpacing:'.06em',marginBottom:6}}>ステータス / STATUS</label>
+                        {(() => { const statusNeedsBilling = projectInfo.status !== '完了' && !billingIsComplete(projectInfo.billingRecords || []); return (
+                                                                        <div style={{ marginBottom:16, padding:'10px 10px 12px', borderRadius:10, background: statusNeedsBilling ? 'rgba(239, 68, 68, 0.06)' : 'rgba(255,255,255,0.04)', border: statusNeedsBilling ? '1px solid rgba(239,68,68,0.75)' : '1px solid rgba(255,255,255,0.08)', boxShadow: statusNeedsBilling ? '0 0 0 1px rgba(239,68,68,0.25)' : 'none' }}>
+                                  <label style={{display:'block',fontSize:9,fontWeight:700,color: statusNeedsBilling ? '#fca5a5' : 'rgba(255,255,255,0.55)',textTransform:'uppercase',letterSpacing:'.06em',marginBottom:6}}>ステータス / STATUS</label>
                                   <select value={projectInfo.status||''} onChange={(e)=>onStatusChange ? onStatusChange(e.target.value) : setProjectInfo({ ...projectInfo, status: e.target.value })}
-                                    style={{ width:'100%', padding:'11px 12px', background:'rgba(17,24,39,0.42)', border: (projectInfo.status !== '完了' && parseNumericValue(projectInfo.billingAmount) <= 0) ? '1px solid rgba(239,68,68,0.9)' : '1px solid rgba(255,255,255,0.12)', color:'#fff', borderRadius:8, fontSize:14, outline:'none', boxSizing:'border-box', maxWidth:'100%', fontFamily:'inherit', WebkitAppearance:'none', boxShadow: (projectInfo.status !== '完了' && parseNumericValue(projectInfo.billingAmount) <= 0) ? 'inset 0 0 0 1px rgba(239,68,68,0.2)' : 'none' }}>
+                                    style={{ width:'100%', padding:'11px 12px', background:'rgba(17,24,39,0.42)', border: statusNeedsBilling ? '1px solid rgba(239,68,68,0.9)' : '1px solid rgba(255,255,255,0.12)', color:'#fff', borderRadius:8, fontSize:14, outline:'none', boxSizing:'border-box', maxWidth:'100%', fontFamily:'inherit', WebkitAppearance:'none', boxShadow: statusNeedsBilling ? 'inset 0 0 0 1px rgba(239,68,68,0.2)' : 'none' }}>
                                     <option value="" style={{background:'#fff',color:'#111'}}>選択してください</option>
                                     {MASTER_DATA.statuses.map(opt => <option key={opt} value={opt} style={{background:'#fff',color:'#111'}}>{opt}</option>)}
                                   </select>
                                   <div style={{marginTop:8,fontSize:10,lineHeight:1.5,color:'#fca5a5'}}>
-                                    ※ 請求金額・原価の入力確認後に完了へ移行してください。
+                                    ※ 請求の記録（一括か残金）と原価を確かめてから、完了にしてください。
                                   </div>
                                 </div>
+                        ); })()}
                         {/* マニフェスト */}
                         <div style={{marginBottom:16}}>
                           <label style={{display:'block',fontSize:9,fontWeight:700,color:'rgba(255,255,255,0.45)',textTransform:'uppercase',letterSpacing:'.06em',marginBottom:10}}>マニフェスト / MANIFEST</label>
@@ -10553,8 +10785,12 @@ const makeDefaultProjectInfo = () => ({
   projectId: '', projectNumber: '', projectName: '', client: '', workLocation: '',
   salesPerson: '', siteManager: '', startDate: '', endDate: '',
   contractType: 'フェイス', contractAmount: '', additionalAmount: '', billingAmount: '', status: '着工前・進行中',
-  invoiceMonth: '', // 請求月 'YYYY-MM'
-  // DBから読んだときの値（保存のときに「完了以外→完了」「請求月を新しく入れた」を見分ける）
+  invoiceMonth: '', // 請求月 'YYYY-MM'（古い欄。請求の記録が出そろったときの、いちばん新しい請求月）
+  // 請求の記録（project_info.billing_records）。billingRecords＝画面の行、billingRecordsSaved＝開いたとき（保存したとき）の中身（比べる用の文字）、
+  // billingAmountLoaded＝開いたときの billingAmount（請求の記録を元に戻したときに使う）、
+  // billingLegacyNoMonth＝古い欄に請求金額だけがあり請求月が無い（請求の記録に移していない）ときの金額
+  billingRecords: [], billingRecordsSaved: '[]', billingAmountLoaded: '', billingLegacyNoMonth: '',
+  // DBから読んだときの値（保存のときに「完了以外→完了」を見分ける）
   savedStatus: '', savedInvoiceMonth: '',
   savedContractType: null, // DBの請負区分（null のままなら、発注者から決めた値を見せている）
   billingFilledFromEstimate: '', // 完了でDBの請求金額が空のとき、見せるために入れた見積＋追加（入れていなければ空）
@@ -10592,6 +10828,7 @@ const normalizeProjectInfo = (overrides = {}, siteName = '') => {
     documentsChecklist: safeChecklist,
     manifestRows: safeManifestRows,
     miscItems: Array.isArray(overrides.miscItems) ? overrides.miscItems : [],
+    billingRecords: Array.isArray(overrides.billingRecords) ? overrides.billingRecords : [],
     expenses: Array.isArray(overrides.expenses) ? overrides.expenses : [],
     contractedDisposalSites: Array.isArray(overrides.contractedDisposalSites) ? overrides.contractedDisposalSites : [],
     outsourcingItems: Array.isArray(overrides.outsourcingItems) ? overrides.outsourcingItems : [],
@@ -10613,6 +10850,12 @@ const projectInfoFromRow = (d, siteName) => {
   const estimateBase = (parseFloat(d.contract_amount) || 0) + (parseFloat(d.additional_amount) || 0);
   // 完了でDBの請求金額が空なら、見積＋追加を請求金額として見せる（画面だけ。開いて保存しただけではDBに書かない）
   const billingFilledFromEstimate = d.billing_amount == null && normalizedStatus === '完了' ? String(estimateBase) : '';
+  const billingAmount = d.billing_amount != null ? String(d.billing_amount) : billingFilledFromEstimate;
+  // 請求の記録。DBが空（null・欄なし）なら、古い欄に金額と請求月の両方があるときだけ「一括」1行として読む（移す前の現場）
+  const hasBillingRecords = Array.isArray(d.billing_records);
+  const legacyMonth = normalizeInvoiceMonth(d.invoice_month);
+  const billingRecords = hasBillingRecords ? billingRowsFromDb(d.billing_records)
+    : (d.billing_amount != null && legacyMonth ? [{ month: legacyMonth, kind: '一括', amount: String(d.billing_amount), memo: '旧欄から移行' }] : []);
   const contractType = d.contract_type || resolveContractTypeByClient(d.client || '');
   return normalizeProjectInfo({
     projectId: d.id || '',
@@ -10629,10 +10872,14 @@ const projectInfoFromRow = (d, siteName) => {
     savedContractType: d.contract_type ?? null,
     contractAmount: d.contract_amount || '',
     additionalAmount: d.additional_amount || '',
-    billingAmount: d.billing_amount != null ? String(d.billing_amount) : billingFilledFromEstimate,
+    billingAmount,
     billingFilledFromEstimate,
-    invoiceMonth: normalizeInvoiceMonth(d.invoice_month),
-    savedInvoiceMonth: normalizeInvoiceMonth(d.invoice_month),
+    invoiceMonth: legacyMonth,
+    savedInvoiceMonth: legacyMonth,
+    billingRecords,
+    billingRecordsSaved: billingRowsKey(billingRecords),
+    billingAmountLoaded: billingAmount,
+    billingLegacyNoMonth: !hasBillingRecords && d.billing_amount != null && !legacyMonth ? String(d.billing_amount) : '',
     status: normalizedStatus,
     savedStatus: normalizedStatus,
     discharger: d.discharger || '',
@@ -10954,7 +11201,7 @@ export default function LOGIOApp() {
       const { name: normalizedName, projectNumber } = created;
       setSites(prev => [...prev, { name: normalizedName, projectNumber, status: '着工前・進行中' }]);
       setSelectedSite(normalizedName);
-      setProjectInfo({ projectId: '', projectNumber, projectName: normalizedName, contractType: 'フェイス', workType: '', client: '', workLocation: '', salesPerson: '', siteManager: '', startDate: '', endDate: '', contractAmount: '', additionalAmount: '', billingAmount: '', invoiceMonth: '', status: '着工前・進行中', savedStatus: '着工前・進行中', discharger: '', transportCompany: '', contractedDisposalSites: [], transferCost: '', leaseCost: '', materialsCost: '', expenses: [], outsourcingItems: [], sgaItems: [], manifestRows: [{disposal:'',transport:'',count:'1'}], manifestDischarger: '', manifestType: '', manifestIssuer: '', manifestRemarks: '', miscItems: [], paymentDueDate: '', paymentTerms: '', invoiceRecipient: '', subcontractAmount: '', subcontractor: '', subcontractTerms: '', subcontractInvoiceRecipient: '', documentsChecklist: {work:false,paperManifest:false,eManifest:false,treatmentContract:false,estimateContract:false,signboard:false,preInvoice:false,postInvoice:false,safetyDocs:false} });
+      setProjectInfo({ projectId: '', projectNumber, projectName: normalizedName, contractType: 'フェイス', workType: '', client: '', workLocation: '', salesPerson: '', siteManager: '', startDate: '', endDate: '', contractAmount: '', additionalAmount: '', billingAmount: '', invoiceMonth: '', billingRecords: [], billingRecordsSaved: '[]', billingAmountLoaded: '', billingLegacyNoMonth: '', status: '着工前・進行中', savedStatus: '着工前・進行中', discharger: '', transportCompany: '', contractedDisposalSites: [], transferCost: '', leaseCost: '', materialsCost: '', expenses: [], outsourcingItems: [], sgaItems: [], manifestRows: [{disposal:'',transport:'',count:'1'}], manifestDischarger: '', manifestType: '', manifestIssuer: '', manifestRemarks: '', miscItems: [], paymentDueDate: '', paymentTerms: '', invoiceRecipient: '', subcontractAmount: '', subcontractor: '', subcontractTerms: '', subcontractInvoiceRecipient: '', documentsChecklist: {work:false,paperManifest:false,eManifest:false,treatmentContract:false,estimateContract:false,signboard:false,preInvoice:false,postInvoice:false,safetyDocs:false} });
       alert(`✅ 現場「${normalizedName}」を追加しました\nPROJECT NO.: ${projectNumber}`);
       return true;
     } catch (error) { console.error(error); alert('❌ 現場の追加に失敗しました'); return false; }
@@ -11043,17 +11290,18 @@ export default function LOGIOApp() {
       const missing = missingForCompletion(projectInfo);
       if (missing.length > 0) { alert(completionBlockedMessage(missing)); return; }
     }
-    const billingValue = parseNumericValue(projectInfo.billingAmount);
-    const invoiceMonth = normalizeInvoiceMonth(projectInfo.invoiceMonth);
-    // 請求金額をDBに書くかどうか
-    //  ・完了にするとき：画面に出ている請求金額を必ず書く
-    //  ・すでに完了の現場で請求月を新しく入れたとき：画面に出ている請求金額も書く（請求月を入れる＝請求金額も確定）
-    //  ・見積＋追加を見せているだけの完了現場：請求金額の欄を変えたときだけ書く（開いて保存しただけでは書かない）
-    //  ・それ以外：今までどおり、欄に何か入っていれば書く
-    const invoiceMonthNewlySetOnDone = projectInfo.savedStatus === '完了' && !!invoiceMonth && !normalizeInvoiceMonth(projectInfo.savedInvoiceMonth);
-    const billingEntered = projectInfo.billingAmount !== '' && projectInfo.billingAmount !== null && projectInfo.billingAmount !== undefined;
-    const showingEstimateOnly = !!projectInfo.billingFilledFromEstimate && projectInfo.billingAmount === projectInfo.billingFilledFromEstimate;
-    const writeBilling = becomingDone || invoiceMonthNewlySetOnDone || (billingEntered && !showingEstimateOnly);
+    // 請求の記録は、中身が開いたときと違うときだけ送る（送るときは古い欄の請求金額・請求月も一緒に書く）。
+    // 触らずに保存したときは、請求の記録も古い欄も送らない（完了で請求の記録が無い現場も、そのまま保存できる）
+    const billingRows = projectInfo.billingRecords || [];
+    const writeBillingRecords = billingRowsKey(billingRows) !== (projectInfo.billingRecordsSaved ?? '[]');
+    if (writeBillingRecords) {
+      const billingErrors = validateBillingRows(billingRows, projectInfo.status, billingHadSavedRows(projectInfo));
+      if (billingErrors.length > 0) {
+        alert(`❌ 保存していません\n\n請求の記録を直してください：\n・${billingErrors.join('\n・')}`);
+        return;
+      }
+    }
+    const billingPayload = writeBillingRecords ? billingColumns(billingRows) : null;
     // 予想（原価メモ）は、予想の欄の中身が開いたときと違うときだけ送る
     // （触らずに保存したときは送らない＝今の forecast を残す。開いている間に別の所で入れた予想も上書きしない）
     const forecastFormSent = projectInfo.forecastForm;
@@ -11089,27 +11337,33 @@ export default function LOGIOApp() {
       // 送る欄は projectInfoToColumns に書いたものだけ（DBは送った欄だけを書き換える）。
       // forecast（予想）と cost_memo（原価メモ）は、その欄を変えたときだけ下で足す
       const projectPayload = projectInfoToColumns(projectInfo, selectedSite, contractTypeValue);
-      projectPayload.invoice_month = invoiceMonth || null; // 未入力は null（空の文字にしない）
       if (!writeContractType) delete projectPayload.contract_type;
-      if (writeBilling) projectPayload.billing_amount = billingValue > 0 ? billingValue : null;
+      if (billingPayload) Object.assign(projectPayload, billingPayload); // 請求の記録と、古い欄（出そろっていなければ null）
       if (writeForecast) projectPayload.forecast = forecastValue; // 全部空なら null（予想を消す）
       if (writeCostMemo) projectPayload.cost_memo = costMemoValue; // 空なら null（原価メモを消す）
       if (writeAnswerDraft) projectPayload.answer_check = applyAnswerDraft(await fetchAnswerCheck(selectedSite), answerDraftParsed);
 
-      // DBに欄がない項目は外して保存し直し、外した項目は画面で警告する（site_name は外さない）
+      // DBに欄がない項目は外して保存し直し、外した項目は画面で警告する
+      // （site_name と請求の記録は外さない。請求の記録の欄が無いのに古い欄だけ書き換えると、請求金額が消えるため）
       const { droppedColumns } = await saveDroppingMissingColumns(
         projectPayload,
         payload => sb('project_info').upsert(payload, 'site_name'),
-        column => column !== 'site_name'
+        canDropProjectColumn
       );
       // 保存できたので、「DBから読んだときの値」を今の値にそろえる（続けて保存したときの判定のため）
       setProjectInfo(prev => ({
         ...prev,
         savedStatus: projectPayload.status,
         client: projectPayload.client,
-        savedInvoiceMonth: droppedColumns.includes('invoice_month') ? prev.savedInvoiceMonth : invoiceMonth,
         savedContractType: writeContractType && !droppedColumns.includes('contract_type') ? contractTypeValue : prev.savedContractType,
-        billingFilledFromEstimate: writeBilling && !droppedColumns.includes('billing_amount') ? '' : prev.billingFilledFromEstimate,
+        // 請求の記録を書いたら、「開いたときの中身」を送った中身にそろえる
+        ...(billingPayload ? {
+          billingRecordsSaved: billingRowsKey(billingRows),
+          billingAmountLoaded: billingPayload.billing_amount != null ? String(billingPayload.billing_amount) : '',
+          savedInvoiceMonth: billingPayload.invoice_month || '',
+          billingFilledFromEstimate: '',
+          billingLegacyNoMonth: '',
+        } : {}),
         // 予想を書いたら、原価分析のタブにすぐ出るように forecast を今の値にし、「開いたときの中身」も送った中身にそろえる
         ...(writeForecast && !droppedColumns.includes('forecast') ? { forecast: forecastValue, forecastFormSaved: forecastFormSent } : {}),
         // 原価メモを書いたら、ホームのカードにすぐ出るように costMemo を今の値にし、「開いたときの中身」も送った中身にそろえる

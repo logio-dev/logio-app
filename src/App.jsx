@@ -3171,11 +3171,12 @@ const describeLock = (lock) => {
 };
 
 // 貼り付けの確認に使う今の DB の中身（現場・案件・日報）と、通してよい名前の一覧
-async function loadPasteContext() {
+// reportsOrder：書き出しは 'date.asc,id.asc'（同じ日の日報の並びを決まった形にし、1000件ごとに分けて読む境目で抜け・重なりが出ないようにする）
+async function loadPasteContext(reportsOrder = 'date.asc') {
   const [sites, pis, reports] = await Promise.all([
     loadAllRowsForSales('sites', '*', 'created_at.asc'),
     loadAllRowsForSales('project_info', '*', 'site_name.asc'),
-    loadAllRowsForSales('reports', '*', 'date.asc'),
+    loadAllRowsForSales('reports', '*', reportsOrder),
   ]);
   const siteNames = new Set(sites.map(s => String(s?.name ?? '')).filter(Boolean));
   const byNumber = new Map(); // 工事番号 → project_info の行（2つ以上あれば配列）
@@ -3260,7 +3261,8 @@ function exportReport(r, projectNumber) {
   };
   if ((r.scrap_items || []).length) o.scrapItems = r.scrap_items;
   o.memo = r.memo || '';
-  o._ref = { siteName: r.site_name, dayCost: calcReportDayMoney(reportFromRow(r)).cost, updatedBy: r.updated_by || '', createdAt: r.created_at || '', photoCount: (r.photo_urls || []).length, weather: r.weather || '', workCategory: wd.workCategory || '' };
+  // photoUrls＝写真の場所（DB の photo_urls をそのまま。バックアップ用。貼っても使わない）
+  o._ref = { siteName: r.site_name, dayCost: calcReportDayMoney(reportFromRow(r)).cost, updatedBy: r.updated_by || '', createdAt: r.created_at || '', photoCount: (r.photo_urls || []).length, photoUrls: r.photo_urls ?? [], weather: r.weather || '', workCategory: wd.workCategory || '' };
   return o;
 }
 
@@ -3893,12 +3895,56 @@ async function saveMiscPaste(prep) {
 const exportMiscItems = (items) => (items || []).map(m => ({ name: m.name, days: m.days ?? null, amount: m.amount ?? 0, kubun: costKubunOf(m), month: isMonthText(m.month) ? m.month : '' }));
 // 請求の記録の状態（書き出しの _ref 用）
 const billingStatusText = (rows) => ((rows || []).length === 0 ? 'なし' : billingIsComplete(rows) ? '出そろい' : '出来高の途中');
+// 1現場ぶんの書き出し。type "project" と、type "backup" の projects の1件は、どちらもここで作る（同じ形になるように）
+// pi＝その現場の project_info の行（無い現場は null）、reports＝その現場の日報（DB の行）
+function exportProjectJson(siteName, pi, reports, exportedAt) {
+  const info = pi ? projectInfoFromRow(pi, siteName) : normalizeProjectInfo({}, siteName);
+  const sorted = [...reports].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const money = calcSiteMoney(sorted.map(reportFromRow), info);
+  const projectNumber = pi?.project_number || '';
+  return {
+    version: PASTE_VERSION, type: 'project', exportedAt,
+    project: { mode: 'update', projectNumber, ...exportProjectFields(info), billingRecords: billingRowsToDb(info.billingRecords),
+      // costMemo・answerCheck＝原価メモ・答え合わせの中身（DB の cost_memo・answer_check をそのまま。バックアップ用。貼っても使わない）
+      _ref: { projectName: siteName, status: info.status, billingStatus: billingStatusText(info.billingRecords), billingRecordsSaved: Array.isArray(pi?.billing_records), billingLegacyNoMonth: info.billingLegacyNoMonth ? Number(info.billingLegacyNoMonth) : null, billingAmount: info.billingAmount === '' ? null : Number(info.billingAmount), invoiceMonth: info.invoiceMonth || '', forecast: info.forecast ?? null, hasCostMemo: info.costMemo != null, hasAnswerCheck: info.answerCheck != null, costMemo: pi?.cost_memo ?? null, answerCheck: pi?.answer_check ?? null, transferCost: Number(info.transferCost) || 0, leaseCost: Number(info.leaseCost) || 0, materialsCost: Number(info.materialsCost) || 0, revenue: money.revenue, cost: money.cost, grossProfit: money.grossProfit } },
+    miscItems: exportMiscItems(info.miscItems),
+    reports: sorted.map(r => exportReport(r, projectNumber)),
+  };
+}
+// 全件バックアップ（type "backup"）。DB はまとめて1回読み、全現場を1回で返す。止めずに全部入れ、気になることは errors に書く
+// projects に入らない DB の行（画面に出ない行・同じ名前の2行目から）は、notIncluded に行の中身をそのまま入れる（貼り戻しはできない。残すため）
+function exportBackupJson(ctx, exportedAt, list) {
+  const pisBySite = new Map(ctx.pis.map(p => [p.site_name, p]));
+  const reportsBySite = new Map();
+  ctx.reports.forEach(r => { const l = reportsBySite.get(r.site_name); if (l) l.push(r); else reportsBySite.set(r.site_name, [r]); });
+  // 現場（sites）の名前ごとに1件。案件情報と日報は現場名でつながるので、同じ名前の行が2つ以上あっても projects は1件（1つ目の行）
+  const rowsByName = new Map();
+  ctx.sites.forEach(s => { const name = String(s?.name ?? ''); if (!name) return; const l = rowsByName.get(name); if (l) l.push(s); else rowsByName.set(name, [s]); });
+  const names = [...rowsByName.keys()];
+  const projects = names.map(name => exportProjectJson(name, pisBySite.get(name) || null, reportsBySite.get(name) || [], exportedAt));
+  const errors = [];
+  const notIncluded = [];
+  rowsByName.forEach((rows, name) => {
+    if (rows.length < 2) return;
+    const no = pisBySite.get(name)?.project_number || rows[0].project_number || '工事番号なし';
+    errors.push(`同じ名前の行が${rows.length}つあります：現場の一覧（sites）の ${name}（${no}）。projects には1件だけ入れ、2つ目からの ${rows.length - 1} 行は notIncluded に中身ごと入れています`);
+    rows.slice(1).forEach((row, i) => notIncluded.push({ table: 'sites', reason: `同じ名前の行の${i + 2}つ目（projects には1つ目の行の現場として入っている）`, label: `現場の一覧：${no} ${name}（id ${row.id}）`, row }));
+  });
+  ctx.byNumber.forEach((hits, n) => { if (hits.length > 1) errors.push(`工事番号 ${n} の現場が ${hits.length} つあります（${hits.map(h => h.site_name).join('・')}）。どれも入れています。この工事番号では type "project" の書き出しも貼り戻しも止まるので、画面で直してください`); });
+  const noNumber = projects.filter(p => !p.project.projectNumber).map(p => p.project._ref.projectName);
+  if (noNumber.length) errors.push(`工事番号の無い現場が ${noNumber.length} つあります（${noNumber.join('・')}）。入れていますが、貼り戻すには工事番号が要ります`);
+  // 現場の一覧（sites）に無い現場名の行は、画面にも出ず貼り戻しもできない。中身をそのまま残す
+  ctx.pis.filter(p => !rowsByName.has(p.site_name)).forEach(row => notIncluded.push({ table: 'project_info', reason: '現場の一覧に無い現場名', label: `案件情報：${row.project_number || '工事番号なし'} ${row.site_name}`, row }));
+  ctx.reports.filter(r => !rowsByName.has(r.site_name)).forEach(row => notIncluded.push({ table: 'reports', reason: '現場の一覧に無い現場名', label: `日報：${row.site_name} ${row.date}（id ${row.id}）`, row }));
+  const counts = { sites: projects.length, reports: projects.reduce((s, p) => s + p.reports.length, 0), miscItems: projects.reduce((s, p) => s + p.miscItems.length, 0) };
+  return { version: PASTE_VERSION, type: 'backup', exportedAt, counts, errors, notIncluded, list, projects };
+}
 async function runExport(text, unitPricesByVendor) {
   const parsed = parsePasteRequest(text);
   if (!parsed.ok) return parsed;
   const q = parsed.value; const errors = [];
   checkKeys(q, ['type', 'projectNumber', 'month'], '条件', errors);
-  if (!['project', 'month', 'list', 'masters'].includes(q.type)) errors.push(`type${showVal(q.type)}："project"・"month"・"list"・"masters" のどれかにしてください`);
+  if (!['project', 'month', 'list', 'masters', 'backup'].includes(q.type)) errors.push(`type${showVal(q.type)}："project"・"month"・"list"・"masters"・"backup" のどれかにしてください`);
   if (q.type === 'month' && !/^\d{4}-(0[1-9]|1[0-2])$/.test(q.month || '')) errors.push(`month${showVal(q.month)}：「2026-10」の形で書いてください`);
   if (errors.length) return { ok: false, errors };
   const exportedAt = jstIsoNow();
@@ -3924,30 +3970,23 @@ async function runExport(text, unitPricesByVendor) {
       unitPrices: Object.fromEntries(Object.entries(unitPricesByVendor || {}).map(([v, rows]) => [v, (rows || []).map(r => ({ item: r.item, unit: r.unit, price: Number(r.price) || 0, category: r.category || '' }))])),
     } };
   }
-  const ctx = await loadPasteContext();
+  const ctx = await loadPasteContext('date.asc,id.asc');
   const numberOf = name => (ctx.pis.find(p => p.site_name === name)?.project_number) || (ctx.sites.find(s => s.name === name)?.project_number) || '';
   const siteSummary = (name) => { const pi = ctx.pis.find(p => p.site_name === name); const info = pi ? projectInfoFromRow(pi, name) : normalizeProjectInfo({}, name); return { info, pi }; };
-  if (q.type === 'list') {
+  const listJson = () => {
     const seen = new Set();
     const projects = ctx.sites.filter(s => { const k = String(s.name || '').trim().toLowerCase(); if (!k || seen.has(k)) return false; seen.add(k); return true; }).map(s => {
       const { info } = siteSummary(s.name);
       return { projectNumber: numberOf(s.name), projectName: s.name, client: info.client || '', startDate: info.startDate || '', endDate: info.endDate || '', contractAmount: Number(info.contractAmount) || 0, additionalAmount: Number(info.additionalAmount) || 0, siteManager: info.siteManager || '', salesPerson: info.salesPerson || '', status: info.status };
     });
-    return { ok: true, json: { version: PASTE_VERSION, type: 'list', exportedAt, count: projects.length, projects } };
-  }
+    return { version: PASTE_VERSION, type: 'list', exportedAt, count: projects.length, projects };
+  };
+  if (q.type === 'list') return { ok: true, json: listJson() };
+  if (q.type === 'backup') return { ok: true, json: exportBackupJson(ctx, exportedAt, listJson()) };
   if (q.type === 'project') {
     const pi = resolveProjectNumber(ctx, q.projectNumber, '条件', errors);
     if (!pi) return { ok: false, errors };
-    const info = projectInfoFromRow(pi, pi.site_name);
-    const reports = ctx.reports.filter(r => r.site_name === pi.site_name).sort((a, b) => String(a.date).localeCompare(String(b.date)));
-    const money = calcSiteMoney(reports.map(reportFromRow), info);
-    return { ok: true, json: {
-      version: PASTE_VERSION, type: 'project', exportedAt,
-      project: { mode: 'update', projectNumber: pi.project_number, ...exportProjectFields(info), billingRecords: billingRowsToDb(info.billingRecords),
-        _ref: { projectName: pi.site_name, status: info.status, billingStatus: billingStatusText(info.billingRecords), billingRecordsSaved: Array.isArray(pi.billing_records), billingLegacyNoMonth: info.billingLegacyNoMonth ? Number(info.billingLegacyNoMonth) : null, billingAmount: info.billingAmount === '' ? null : Number(info.billingAmount), invoiceMonth: info.invoiceMonth || '', forecast: info.forecast ?? null, hasCostMemo: info.costMemo != null, hasAnswerCheck: info.answerCheck != null, transferCost: Number(info.transferCost) || 0, leaseCost: Number(info.leaseCost) || 0, materialsCost: Number(info.materialsCost) || 0, revenue: money.revenue, cost: money.cost, grossProfit: money.grossProfit } },
-      miscItems: exportMiscItems(info.miscItems),
-      reports: reports.map(r => exportReport(r, pi.project_number)),
-    } };
+    return { ok: true, json: exportProjectJson(pi.site_name, pi, ctx.reports.filter(r => r.site_name === pi.site_name), exportedAt) };
   }
   // month: その月の日報すべて（全現場）
   const from = `${q.month}-01`, to = `${q.month}-31`;
@@ -4079,22 +4118,25 @@ function ExportCard({ unitPricesByVendor }) {
     if (!r.ok) { setOut(''); setState({ status: 'error', errors: r.errors }); return; }
     const s = JSON.stringify(r.json, null, 2);
     const j = r.json;
-    const what = j.type === 'project' ? `${j.project.projectNumber} ${j.project._ref.projectName}・日報 ${j.reports.length}件` : j.type === 'month' ? `${j.month}・${j.siteCount}現場・日報 ${j.reportCount}件` : j.type === 'list' ? `現場 ${j.count}件` : '選べる言葉の一覧';
-    setOut(s); setState({ status: 'ok', text: `書き出しました（${what}・${s.length.toLocaleString('ja-JP')} 文字）` });
+    const what = j.type === 'project' ? `${j.project.projectNumber} ${j.project._ref.projectName}・日報 ${j.reports.length}件` : j.type === 'month' ? `${j.month}・${j.siteCount}現場・日報 ${j.reportCount}件` : j.type === 'list' ? `現場 ${j.count}件`
+      : j.type === 'backup' ? `全件バックアップ：現場 ${j.counts.sites}件・日報 ${j.counts.reports}件・現場経費 ${j.counts.miscItems}行` : '選べる言葉の一覧';
+    // バックアップの errors・notIncluded は、結果の欄にも出す
+    const notes = j.type === 'backup' ? [...(j.errors.length ? ['気をつけること（errors）：', ...j.errors.map(e => `・${e}`)] : []), ...(j.notIncluded.length ? ['projects の外に、DB の行の中身ごと入れたもの（notIncluded・貼り戻しはできない）：', ...j.notIncluded.map(e => `・${e.label}（${e.reason}）`)] : [])] : [];
+    setOut(s); setState({ status: 'ok', text: `書き出しました（${what}・${s.length.toLocaleString('ja-JP')} 文字）`, notes });
   };
   const handleCopy = async () => {
     if (!out) return;
     try { await navigator.clipboard.writeText(out); setCopied('コピーしました'); }
     catch { try { outRef.current?.select(); document.execCommand('copy'); setCopied('コピーしました'); } catch { setCopied('コピーできませんでした（欄を選んでコピーしてください）'); } }
   };
-  const lines = { empty: ['条件を書いて「書き出す」を押してください'], checking: ['書き出しています…'], ok: [state.text], error: ['書き出せません', ...(state.errors || []).map(e => `・${e}`)] }[state.status] || [];
+  const lines = { empty: ['条件を書いて「書き出す」を押してください'], checking: ['書き出しています…'], ok: [state.text, ...(state.notes || [])], error: ['書き出せません', ...(state.errors || []).map(e => `・${e}`)] }[state.status] || [];
   return (
     <div style={PASTE_BOX}>
       <button id="export-toggle" type="button" aria-expanded={open} aria-controls="export-fields" onClick={() => setOpen(o => !o)}
         style={{ width: '100%', padding: 0, background: 'none', border: 'none', cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'inherit' }}>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={PASTE_TITLE}>書き出し</div>
-          <div style={{ marginTop: 4, fontSize: 11, color: 'rgba(255,255,255,0.5)', lineHeight: 1.4 }}>案件・日報・現場経費・選べる言葉を JSON で出します（保存はしません）</div>
+          <div style={{ marginTop: 4, fontSize: 11, color: 'rgba(255,255,255,0.5)', lineHeight: 1.4 }}>案件・日報・現場経費・選べる言葉・全件バックアップを JSON で出します（保存はしません）</div>
         </div>
         <GradChevron open={open} size={16} />
       </button>

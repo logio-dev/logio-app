@@ -396,6 +396,7 @@
 | `{ "type": "month", "month": "2026-10" }` | その月の日報すべて（全現場）。現場ごとに工事番号・現場名・ステータス・現場経費を付ける |
 | `{ "type": "list" }` | 現場の一覧（工事番号・現場名・発注者・工期・金額・責任者・営業・ステータス） |
 | `{ "type": "masters" }` | 貼り付けで使える言葉の一覧（請負区分、工事種別、営業担当、現場責任者、記入者、課、区分と単価、外注会社、日報で使われた名前、時刻、配車の種類と配車費、処分先、買取業者、運搬会社、マニ伝種類、車種と車両費、重機、区分、単位、単価表のある処分先の決め方、単価表の品目と単価） |
+| `{ "type": "backup" }` | 全件バックアップ（2026-12-06 に足した）。下の「backup」。全現場の project を1回で出す |
 
 ### project の形
 
@@ -407,12 +408,13 @@
     "billingRecords": [ { "month": "2026-09", "kind": "一括", "amount": 6300000, "memo": "旧欄から移行" } ],
     "_ref": { "projectName": "…", "status": "完了", "billingStatus": "出そろい", "billingRecordsSaved": true, "billingLegacyNoMonth": null,
       "billingAmount": 6300000, "invoiceMonth": "2026-09", "forecast": { … },
-      "hasCostMemo": true, "hasAnswerCheck": false, "transferCost": 0, "leaseCost": 0, "materialsCost": 0, "revenue": 0, "cost": 0, "grossProfit": 0 } },
+      "hasCostMemo": true, "hasAnswerCheck": false, "costMemo": { … }, "answerCheck": null,
+      "transferCost": 0, "leaseCost": 0, "materialsCost": 0, "revenue": 0, "cost": 0, "grossProfit": 0 } },
   "miscItems": [ { "name": "…", "days": null, "amount": 0, "kubun": "外注", "month": "2026-11" } ],
   "reports": [ { "mode": "update", "id": "…", "updatedAt": "…", "projectNumber": "2026-057", "date": "…", "recorder": "…",
     "workContent": "…", "inHouseWorkers": [ … ], "outsourcingLabor": [ … ], "vehicles": [ … ], "machinery": [ … ],
     "dailyExpenses": [ … ], "wasteItems": [ … ], "memo": "…",
-    "_ref": { "siteName": "…", "dayCost": 0, "updatedBy": "…", "createdAt": "…", "photoCount": 0, "weather": "", "workCategory": "" } } ]
+    "_ref": { "siteName": "…", "dayCost": 0, "updatedBy": "…", "createdAt": "…", "photoCount": 0, "photoUrls": [], "weather": "", "workCategory": "" } } ]
 }
 ```
 
@@ -422,7 +424,13 @@
   - `miscItems` は `{ "version": 1, "projectNumber": "…", "mode": "replace", "items": miscItems }` で貼ります。
 - 日報は、画面の言葉（区分「日勤」など）と、保存されている値の両方が分かる形で出します。
   - 保存されている値は、金額、`id`、`updatedAt`、`_priceSource`・`_unitPrice`・`_priceOverride`・`_haishiOverride`・`_isSwap` などです。
-- 写真と原価メモの本文は出しません（原価メモは「あるか」だけ）。
+- 原価メモ・答え合わせ・写真の場所は、参考の `_ref` に出します（2026-12-06 に足した。バックアップ用）。
+  - `project._ref.costMemo`：原価メモの中身（DB の `cost_memo` をそのまま）。無ければ `null`。
+  - `project._ref.answerCheck`：答え合わせの中身（DB の `answer_check` をそのまま。割り振り・チェック・確認済み・下書き）。無ければ `null`。
+  - `reports[]._ref.photoUrls`：その日報の写真の場所（DB の `photo_urls` をそのまま）。無ければ `[]`。month（月の日報）の書き出しでも出ます。
+  - `_` で始まるキーなので、**貼り戻しでは読み飛ばします**（貼り付けで原価メモ・答え合わせ・写真は変わりません）。戻すときは、原価メモは `costMemo` を設定・編集の「原価メモ（貼り付け）」に貼ります。答え合わせは、下書き（`answerCheck.draft`）を設定・編集の「答え合わせの下書き（貼り付け）」に貼り、割り振り・チェック・確認済みは原価分析の「予想と実績」で入れ直します。写真は場所（URL）だけで、写真そのものは入っていません。
+  - `hasCostMemo`・`hasAnswerCheck`・`photoCount` は今までどおり出します。
+- 同じ日の日報は、DB の id の順に並べます（何度書き出しても同じ並びになるように）。
 - 請求の記録（`billingRecords`）と参考の `_ref`：
   - `billingRecords`：請求の記録。DB の請求の記録が空の現場で、古い欄に請求金額と請求月の両方があるときは、それを「一括」1行として出します（画面と同じ）。
   - `_ref.billingStatus`：`"なし"`／`"出そろい"`（一括か残金がある）／`"出来高の途中"`。
@@ -430,6 +438,37 @@
   - `_ref.billingLegacyNoMonth`：古い欄に請求金額だけあり、請求月が無いときの金額（請求の記録には入れていない）。無ければ `null`。
   - `_ref.billingAmount`・`_ref.invoiceMonth`：古い欄（請求が出そろった現場の合計・いちばん新しい請求月）。完了で請求金額が空の現場は、今までどおり見積＋追加を出します。
 - `miscItems[].month`：計上月。無い行は `""`。month（月の日報）の書き出しでも同じです。
+
+### backup の形（全件バックアップ）
+
+毎日のバックアップ用です。DB をまとめて1回読み、全現場を1回で返します（現場ごとに読み直しません）。保存はしません。
+
+```json
+{
+  "version": 1, "type": "backup", "exportedAt": "2026-12-06T10:00:00+09:00",
+  "counts": { "sites": 139, "reports": 423, "miscItems": 112 },
+  "errors": [ "同じ名前の行が3つあります：現場の一覧（sites）の …（2026-119）。…" ],
+  "notIncluded": [
+    { "table": "sites", "reason": "同じ名前の行の2つ目（…）", "label": "現場の一覧：2026-119 …（id …）", "row": { "id": "…", "name": "…", "…": "…" } },
+    { "table": "project_info", "reason": "現場の一覧に無い現場名", "label": "案件情報：2026-035 …", "row": { "site_name": "…", "…": "…" } },
+    { "table": "reports", "reason": "現場の一覧に無い現場名", "label": "日報：… 2026-05-23（id …）", "row": { "id": "…", "…": "…" } } ],
+  "list": { "version": 1, "type": "list", "exportedAt": "…", "count": 139, "projects": [ … ] },
+  "projects": [ { "version": 1, "type": "project", "exportedAt": "…", "project": { … }, "miscItems": [ … ], "reports": [ … ] } ]
+}
+```
+
+| キー | 中身 |
+|---|---|
+| `counts` | `sites`＝`projects` の件数、`reports`＝入れた日報の件数、`miscItems`＝入れた現場経費の行の数 |
+| `errors` | 気をつけること（文字の配列。無ければ `[]`）。止めずに全部入れたうえで書きます。現場の一覧に同じ名前の行が2つ以上あるとき、同じ工事番号の現場が2つ以上あるとき（どれも入れる）、工事番号の無い現場があるとき |
+| `notIncluded` | `projects` に入らない DB の行を、**行の中身そのまま**入れたもの（無ければ `[]`）。1つずつ `table`（DB の表の名前）・`reason`（入らない理由）・`label`（どの行か）・`row`（DB の行そのまま）。**貼り戻しはできません**（残すためのもの）。入るのは次の行です。<br>・現場の一覧（`sites`）に同じ名前の行が2つ以上あるときの、2つ目からの行<br>・現場の一覧に無い現場名の案件情報（`project_info`）と日報（`reports`）。画面にも出ません |
+| `list` | `{ "type": "list" }` の書き出しと同じもの |
+| `projects` | 現場ごとの `{ "type": "project" }` の書き出しと同じもの（全現場ぶん。現場の一覧の古い順） |
+
+- `projects` の1件は、同じ現場を `{ "type": "project" }` で書き出したものと、`exportedAt` 以外まったく同じです（同じ関数で作っています）。`exportedAt` は全部の所で同じ時刻です。
+- 現場の一覧に同じ名前の行が2つ以上ある現場は、案件情報と日報が現場名でつながるため、`projects` には1件だけ入れます（1つ目の行の現場として）。2つ目からの行は `notIncluded` に中身ごと入れ、`errors` に「同じ名前の行が○つ」と書きます。
+- 戻すときは、`projects` の1件ずつを、上の「そのまま貼り戻せます」のとおりに、案件・日報・現場経費の貼り付けに分けて貼ります。今と同じ中身なら、案件と日報は「変更なし」になります（現場経費の貼り付けには「変更なし」の表示が無く、行数と合計が同じと出ます）。
+- 結果の欄（`export-result`）には、件数・文字数と、`errors`・`notIncluded` の中身も出ます。
 
 ---
 
@@ -506,7 +545,7 @@
 | 条件 | 文言 |
 |---|---|
 | 条件が空・JSON でない | `条件を書いてください（例 { "type": "project", "projectNumber": "2026-057" }）`／`条件を JSON として読めません（…）` |
-| type | `type「…」："project"・"month"・"list"・"masters" のどれかにしてください` |
+| type | `type「…」："project"・"month"・"list"・"masters"・"backup" のどれかにしてください` |
 | month の形 | `month「…」：「2026-10」の形で書いてください` |
 
 ### 保存のとき（結果の欄）
@@ -555,4 +594,4 @@
 | `report-update.json` | 日報の修正（書き出しの形のまま、産廃1行目の金額だけ変えた例） |
 | `project-billing.json` | 請求の記録（出来高と残金。2026-12-03 に足した） |
 | `misc-append.json`／`misc-replace.json` | 現場経費の追加／差し替え（計上月あり・なし） |
-| `export-project.json`／`export-month.json`／`export-list.json`／`export-masters.json` | 書き出しの条件 |
+| `export-project.json`／`export-month.json`／`export-list.json`／`export-masters.json`／`export-backup.json` | 書き出しの条件 |

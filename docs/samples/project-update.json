@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "mode": "update",
+      "projectNumber": "2026-000",
+      "workLocation": "東京都荒川区西日暮里1-2-3",
+      "endDate": "2026-11-25",
+      "manifest": {
+        "type": "電子マニフェスト",
+        "issuer": "福島拓也",
+        "rows": [
+          {
+            "disposal": "入間緑化",
+            "transport": "入間緑化",
+            "count": 1
+          },
+          {
+            "disposal": "石坂(積保)",
+            "transport": "自社運搬",
+            "count": 1
+          }
+        ]
+      }
+    }
+  ]
+}

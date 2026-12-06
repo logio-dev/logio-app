@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "reports": [
+    {
+      "mode": "update",
+      "id": "00000000-0000-0000-0000-000000000000",
+      "updatedAt": "2026-11-21T18:30:00+00:00",
+      "projectNumber": "2026-000",
+      "date": "2026-11-21",
+      "recorder": "西貴大",
+      "workContent": "間仕切解体　ボード搬出",
+      "inHouseWorkers": [
+        {
+          "dept": "工事1課",
+          "name": "五十嵐悠哉",
+          "shift": "日勤",
+          "start": "08:30",
+          "end": "17:00",
+          "amount": 25000
+        }
+      ],
+      "outsourcingLabor": [
+        {
+          "company": "ALTEQ",
+          "count": 2,
+          "shift": "日勤",
+          "start": "",
+          "end": "",
+          "amount": 50000
+        }
+      ],
+      "vehicles": [],
+      "machinery": [],
+      "dailyExpenses": [],
+      "wasteItems": [
+        {
+          "haisha": "ワイエム配車",
+          "mode": "産廃処分",
+          "disposalSite": "ワイエム",
+          "material": "廃石膏ボード(改修・解体系)",
+          "quantity": 6,
+          "unit": "㎥",
+          "amount": 58000,
+          "manifestNumber": "97136697895",
+          "vType": "",
+          "vNumber": "",
+          "shift": "昼",
+          "haishiAmount": 22000,
+          "_priceSource": "master",
+          "_unitPrice": 10000,
+          "_priceOverride": false,
+          "_haishiOverride": false,
+          "_isSwap": false
+        },
+        {
+          "haisha": "ワイエム配車",
+          "mode": "産廃処分",
+          "disposalSite": "ワイエム",
+          "material": "混合(管理型)",
+          "quantity": 2,
+          "unit": "㎥",
+          "amount": 21000,
+          "manifestNumber": "97136697895",
+          "vType": "",
+          "vNumber": "",
+          "shift": "昼",
+          "haishiAmount": 0,
+          "_priceSource": "master",
+          "_unitPrice": 10500,
+          "_priceOverride": false,
+          "_haishiOverride": false,
+          "_isSwap": false
+        }
+      ],
+      "memo": ""
+    }
+  ]
+}

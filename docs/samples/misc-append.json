@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "projectNumber": "2026-000",
+  "mode": "append",
+  "items": [
+    {
+      "name": "東リース（スポットクーラー、扇風機）",
+      "days": null,
+      "amount": 174640,
+      "kubun": "外注",
+      "month": "2026-11"
+    }
+  ]
+}

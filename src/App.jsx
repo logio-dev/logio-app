@@ -10041,12 +10041,35 @@ const groupSalesRows = (list, key) => {
   return [...map.entries()].map(([name, l]) => ({ name, ...sumSalesRows(l) })).sort((a, b) => b.revenue - a.revenue || a.name.localeCompare(b.name, 'ja'));
 };
 // 1か月ぶん（今の計算）。確定のときは、この形をそのまま保存する
+// status＝その時点のステータス（「完了」か「着工前・進行中」。原価の印に使う。2026-12-07 から確定のときに一緒に残す）
 function summarizeSalesMonth(entries, month) {
   const list = entries.filter(e => e.month === month)
     .sort((a, b) => b.revenue - a.revenue || String(a.projectNumber).localeCompare(String(b.projectNumber)));
-  const projects = list.map(e => ({ projectNumber: e.projectNumber, siteName: e.siteName, client: e.client, salesPerson: e.salesPerson, kinds: e.kinds, revenue: e.revenue, cost: e.cost, grossProfit: e.grossProfit, metal: e.metal }));
+  const projects = list.map(e => ({ projectNumber: e.projectNumber, siteName: e.siteName, client: e.client, salesPerson: e.salesPerson, kinds: e.kinds, status: e.status, revenue: e.revenue, cost: e.cost, grossProfit: e.grossProfit, metal: e.metal }));
   return { month, totals: sumSalesRows(projects), projects, clients: groupSalesRows(projects, 'client'), persons: groupSalesRows(projects, 'salesPerson') };
 }
+// 原価の印（2026-12-07 西）：ステータス「完了」を、原価が固まった印として使う
+//   （客先へ請求したら請求の記録だけ入れて進行中のまま。翌月10日ごろ業者の請求書と突き合わせたあとで、西さんが完了にする）
+//   完了 → 確認済み／完了でなく、その月の請求が出来高だけ → 出来高の途中／ほか → 原価まだ
+//   確定した月は、確定したときに残したステータスで出す。残っていない（この印を入れる前に確定した）月は「—」
+const COST_MARK_LABELS = { done: '確認済み', progress: '出来高の途中', pending: '原価まだ', none: '—' };
+const costMarkOf = (p) => {
+  if (!p || p.status == null) return 'none';
+  if (p.status === '完了') return 'done';
+  const kinds = p.kinds || [];
+  return kinds.length > 0 && kinds.every(k => k === '出来高') ? 'progress' : 'pending';
+};
+const countCostMarks = (projects) => {
+  const c = { n: 0, done: 0, progress: 0, pending: 0, none: 0 };
+  (projects || []).forEach(p => { c.n += 1; c[costMarkOf(p)] += 1; });
+  return c;
+};
+const costMarkCountText = (c) => {
+  if (c.n === 0) return '';
+  if (c.none === c.n) return `${c.n}件・原価の印はありません（この印を入れる前に確定した月）`;
+  if (c.done === c.n) return `${c.n}件とも原価確認済み`;
+  return `${c.n}件中 原価まだ ${c.pending}件・出来高の途中 ${c.progress}件${c.none ? `・印なし ${c.none}件` : ''}`;
+};
 // 確定したときの数字と今の数字の、現場ごとの差
 function diffClosingProjects(saved, live) {
   const keyOf = p => p.projectNumber || p.siteName;
@@ -10875,6 +10898,8 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
     if (!sga.entered) notes.push('・この月の販管費がまだ入っていません（販管費・営業利益は「未入力」のまま確定します）。');
     if (month >= thisMonth) notes.push('・この月はまだ終わっていません。');
     if (snap.totals.count === 0) notes.push('・この月に請求した現場がありません。');
+    const costPending = snap.projects.filter(p => costMarkOf(p) === 'pending');
+    if (costPending.length) notes.push(`・原価まだの現場が${costPending.length}件あります（${costPending.map(p => [p.projectNumber, p.siteName].filter(Boolean).join(' ')).join('、')}）。`);
     const msg = `${formatInvoiceMonth(month)}を確定します。\n売上 ${salesYen(snap.totals.revenue)}・原価 ${salesYen(snap.totals.cost)}・粗利 ${salesYen(snap.totals.grossProfit)}\n販管費 ${sga.entered ? salesYen(sga.total) : '未入力'}・営業利益 ${sga.entered ? salesYen(snap.totals.grossProfit - sga.total) : '未入力'}\n確定すると、このあとは確定したときの数字を出します（直すときは確定を外して押し直します）。${notes.length ? `\n\n注意\n${notes.join('\n')}` : ''}\n\nこのまま確定しますか？`;
     if (!window.confirm(msg)) return;
     setBusy(true);
@@ -10997,11 +11022,19 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
     ['月', '状態', '件数', '売上', '原価', '粗利', '粗利率', '金属売上'],
     ...yearMonths.map(m => [`${Number(m.key.slice(5))}月`, m.confirmed ? '確定' : '速報', m.count, Math.round(m.revenue), Math.round(m.cost), Math.round(m.grossProfit), m.revenue > 0 ? (m.grossProfit / m.revenue * 100).toFixed(1) + '%' : '', Math.round(m.metal)]),
   ];
+  // 原価の確認の列は、今までの列を動かさないように、いちばん右に足す
   const projectRowsForCopy = () => [
-    ['顧客', '工事番号', '案件名', '営業担当', '種類', '売上', '原価', '粗利', '粗利率', '金属売上'],
-    ...view.projects.map(p => [p.client, p.projectNumber, p.siteName, p.salesPerson, (p.kinds || []).join('・'), Math.round(p.revenue), Math.round(p.cost), Math.round(p.grossProfit), p.revenue > 0 ? (p.grossProfit / p.revenue * 100).toFixed(1) + '%' : '', Math.round(p.metal)]),
-    ['合計', '', `${t.count}件`, '', '', Math.round(t.revenue), Math.round(t.cost), Math.round(t.grossProfit), t.revenue > 0 ? (t.grossProfit / t.revenue * 100).toFixed(1) + '%' : '', Math.round(t.metal)],
+    ['顧客', '工事番号', '案件名', '営業担当', '種類', '売上', '原価', '粗利', '粗利率', '金属売上', '原価の確認'],
+    ...view.projects.map(p => [p.client, p.projectNumber, p.siteName, p.salesPerson, (p.kinds || []).join('・'), Math.round(p.revenue), Math.round(p.cost), Math.round(p.grossProfit), p.revenue > 0 ? (p.grossProfit / p.revenue * 100).toFixed(1) + '%' : '', Math.round(p.metal), COST_MARK_LABELS[costMarkOf(p)]]),
+    ['合計', '', `${t.count}件`, '', '', Math.round(t.revenue), Math.round(t.cost), Math.round(t.grossProfit), t.revenue > 0 ? (t.grossProfit / t.revenue * 100).toFixed(1) + '%' : '', Math.round(t.metal), ''],
   ];
+  const costCount = countCostMarks(view.projects);
+  const COST_MARK_STYLE = {
+    done: { color: DASH.sub },
+    progress: { color: DASH.blue, fontWeight: 700 },
+    pending: { color: DASH.orange, fontWeight: 800, background: 'rgba(255,106,51,0.14)', border: '1px solid rgba(255,106,51,0.55)', borderRadius: 99, padding: '1px 9px' },
+    none: { color: DASH.dim },
+  };
   const copyButton = (key, rows) => (
     <button id={`dash-copy-${key}`} onClick={() => copyTable(key, rows())} style={{ ...dashButton(true), padding: '5px 12px', fontSize: 12 }}>
       {copied === key ? 'コピーしました' : copied === `${key}:ng` ? 'コピーできませんでした' : 'コピー（Excelに貼る）'}
@@ -11102,11 +11135,19 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
                 <span style={{ fontSize: 15, fontWeight: 800 }}>案件ごと（{formatInvoiceMonth(month)}{view.confirmed ? '・確定したときの数字' : ''}）</span>
                 {copyButton('projects', projectRowsForCopy)}
               </div>
+              {costCount.n > 0 && (
+                <div id="dash-cost-pending" data-pending={costCount.pending} data-progress={costCount.progress} data-done={costCount.done} data-none={costCount.none}
+                  style={{ fontSize: isMobile ? 13 : 14, fontWeight: 700, color: costCount.pending ? DASH.text : DASH.sub, marginBottom: 8 }}>
+                  {costCount.done === costCount.n || costCount.none === costCount.n ? costMarkCountText(costCount) : (
+                    <>{costCount.n}件中 <span style={{ color: costCount.pending ? DASH.orange : DASH.sub, fontWeight: 800 }}>原価まだ {costCount.pending}件</span>・<span style={{ color: costCount.progress ? DASH.blue : DASH.sub }}>出来高の途中 {costCount.progress}件</span>{costCount.none ? `・印なし ${costCount.none}件` : ''}</>
+                  )}
+                </div>
+              )}
               <div style={{ overflowX: 'auto' }}>
-                <table id="dash-project-table" style={{ borderCollapse: 'collapse', width: '100%', minWidth: 900, color: DASH.text }}>
-                  <thead><tr>{['顧客', '工事番号', '案件名', '営業担当', '種類', '売上', '原価', '粗利', '粗利率', '金属売上'].map((h, i) => <th key={h} style={{ ...dashTh, ...(i < 5 ? dashLeft : {}) }}>{h}</th>)}</tr></thead>
+                <table id="dash-project-table" style={{ borderCollapse: 'collapse', width: '100%', minWidth: 1000, color: DASH.text }}>
+                  <thead><tr>{['顧客', '工事番号', '案件名', '営業担当', '種類', '売上', '原価', '粗利', '粗利率', '金属売上'].map((h, i) => <th key={h} style={{ ...dashTh, ...(i < 5 ? dashLeft : {}) }}>{h}</th>)}<th id="dash-cost-mark-col" style={{ ...dashTh, ...dashLeft }}>原価の確認</th></tr></thead>
                   <tbody>
-                    {view.projects.length === 0 && <tr><td colSpan={10} style={{ ...dashTd, ...dashLeft, color: DASH.sub }}>この月に請求した現場はありません。</td></tr>}
+                    {view.projects.length === 0 && <tr><td colSpan={11} style={{ ...dashTd, ...dashLeft, color: DASH.sub }}>この月に請求した現場はありません。</td></tr>}
                     {view.projects.map(p => (
                       <tr key={p.projectNumber || p.siteName} data-project={p.projectNumber || p.siteName}>
                         <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal' }}>{p.client}</td>
@@ -11119,6 +11160,7 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
                         <td style={dashTd}>{salesYen(p.grossProfit)}</td>
                         <td style={dashTd}>{salesPctText(salesRateValue(p.grossProfit, p.revenue))}</td>
                         <td style={dashTd}>{salesYen(p.metal)}</td>
+                        {(() => { const mark = costMarkOf(p); return <td data-cost-mark={mark} style={{ ...dashTd, ...dashLeft }}><span style={COST_MARK_STYLE[mark]}>{COST_MARK_LABELS[mark]}</span></td>; })()}
                       </tr>
                     ))}
                     {view.projects.length > 0 && (
@@ -11129,13 +11171,15 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
                         <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(t.grossProfit)}</td>
                         <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesPctText(rate)}</td>
                         <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }}>{salesYen(t.metal)}</td>
+                        <td style={{ ...dashTd, borderTop: `2px solid ${DASH.line}` }} />
                       </tr>
                     )}
                   </tbody>
                 </table>
               </div>
               <div style={{ fontSize: 12, color: DASH.dim, marginTop: 6, lineHeight: 1.6 }}>
-                一括の現場は、原価を全部その請求月に入れています。出来高の現場は、その請求月の末日までの日報・現場経費（計上月）の原価を入れ、残金に残りを全部入れています。
+                一括の現場は、原価を全部その請求月に入れています。出来高の現場は、その請求月の末日までの日報・現場経費（計上月）の原価を入れ、残金に残りを全部入れています。<br />
+                原価の確認：ステータスが完了の現場は「確認済み」（業者の請求書と突き合わせたあとで完了にします）。完了でなく、その月の請求が出来高だけなら「出来高の途中」、ほかは「原価まだ」です。確定した月は、確定したときのステータスで出します（この印を入れる前に確定した月は「—」）。
               </div>
             </div>
             <div>

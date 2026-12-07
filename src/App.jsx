@@ -3246,9 +3246,17 @@ async function loadPasteContext(reportsOrder = 'date.asc') {
     loadAllRowsForSales('project_info', '*', 'site_name.asc'),
     loadAllRowsForSales('reports', '*', reportsOrder),
   ]);
-  const siteNames = new Set(sites.map(s => String(s?.name ?? '')).filter(Boolean));
+  // ゴミ箱の現場（2026-12-07）は、工事番号で探しても出さない（trashedByNumber に分けて「ゴミ箱にある現場です」と返す）
+  const trashed = trashedSiteNames(sites);
+  const siteNames = new Set(sites.filter(s => !isTrashedSiteRow(s)).map(s => String(s?.name ?? '')).filter(Boolean));
   const byNumber = new Map(); // 工事番号 → project_info の行（2つ以上あれば配列）
-  pis.forEach(p => { const n = String(p?.project_number || '').trim(); if (!n || !siteNames.has(p.site_name)) return; byNumber.set(n, [...(byNumber.get(n) || []), p]); });
+  const trashedByNumber = new Map(); // 工事番号 → ゴミ箱の現場の project_info の行
+  pis.forEach(p => {
+    const n = String(p?.project_number || '').trim();
+    if (!n) return;
+    if (siteNames.has(p.site_name)) byNumber.set(n, [...(byNumber.get(n) || []), p]);
+    else if (trashed.has(p.site_name)) trashedByNumber.set(n, [...(trashedByNumber.get(n) || []), p]);
+  });
   const set = (list) => new Set(list.map(x => String(x ?? '').trim()).filter(Boolean));
   const person = set([...MASTER_DATA.inHouseWorkers, ...MASTER_DATA.employees]);
   const company = set(MASTER_DATA.outsourcingCompanies);
@@ -3272,13 +3280,15 @@ async function loadPasteContext(reportsOrder = 'date.asc') {
     if (m?.disposal) { manifestDisposal.add(String(m.disposal).trim()); disposal.add(String(m.disposal).trim()); }
     if (m?.transport) transport.add(String(m.transport).trim());
   }));
-  return { sites, pis, reports, byNumber, names: { person, company, disposal, buyer, transport, manifestDisposal } };
+  return { sites, pis, reports, byNumber, trashed, trashedByNumber, names: { person, company, disposal, buyer, transport, manifestDisposal } };
 }
-// 工事番号 → 現場（見つからない・2つあるときは errors に書いて null）
+// 工事番号 → 現場（見つからない・2つある・ゴミ箱にあるときは errors に書いて null）
 const resolveProjectNumber = (ctx, projectNumber, where, errors) => {
   const n = String(projectNumber ?? '').trim();
   if (!n) { errors.push(`${where}：工事番号（projectNumber）を書いてください`); return null; }
   const hits = ctx.byNumber.get(n) || [];
+  const inTrash = ctx.trashedByNumber?.get(n) || [];
+  if (hits.length === 0 && inTrash.length) { errors.push(`${where}：工事番号 ${n}（${inTrash.map(h => h.site_name).join('・')}）は${SITE_IN_TRASH}`); return null; }
   if (hits.length === 0) { errors.push(`${where}：工事番号 ${n} の現場がありません`); return null; }
   if (hits.length > 1) { errors.push(`${where}：工事番号 ${n} の現場が ${hits.length} つあります（${hits.map(h => h.site_name).join('・')}）。画面で直してから貼ってください`); return null; }
   return hits[0];
@@ -3602,6 +3612,7 @@ async function prepareReportPaste(value, priceMaps) {
       if (batchIds.has(String(stored.id))) errors.push(`${where}：同じ日報（id ${stored.id}）を2回書いています`);
       batchIds.add(String(stored.id));
       pi = ctx.pis.find(p => p.site_name === stored.site_name) || { site_name: stored.site_name, project_number: '' };
+      if (ctx.trashed.has(stored.site_name)) { errors.push(`${where}：この日報の現場（${pi.project_number || '工事番号なし'} ${stored.site_name}）は${SITE_IN_TRASH}`); continue; }
       if (!r.updatedAt) errors.push(`${where}：書き出したときの updatedAt を書いてください（別の人の修正を上書きしないため）`);
       else if (!sameTime(r.updatedAt, reportUpdatedAt(stored))) errors.push(`${where}：書き出した後に、別の人が直しています（今の更新日時 ${reportUpdatedAt(stored)}・更新者 ${stored.updated_by || '不明'}）。もう一度書き出してから直してください`);
       if (r.projectNumber != null && String(r.projectNumber).trim() !== String(pi.project_number || '')) errors.push(`${where}：この日報は ${pi.project_number || '工事番号なし'}（${stored.site_name}）の日報です。現場の付け替えはできません`);
@@ -3803,8 +3814,9 @@ async function prepareProjectPaste(value, selectedSite) {
       siteName = String(p.projectName ?? '').trim();
       if (!siteName) errors.push(`${where}：現場名（projectName）を書いてください`);
       if (p.projectNumber != null) errors.push(`${where}：新規では工事番号（projectNumber）は書けません（保存したときに自動で決まります）`);
-      const dup = ctx.sites.find(s => nameKey(s.name) === nameKey(siteName));
-      if (siteName && dup) { const pi = ctx.pis.find(x => x.site_name === dup.name); errors.push(`${where}：同じ名前の現場があります：${pi?.project_number || dup.project_number || '工事番号なし'}（${dup.name}）`); }
+      const sameName = ctx.sites.filter(s => nameKey(s.name) === nameKey(siteName));
+      const dup = sameName.find(s => !isTrashedSiteRow(s)) || sameName[0];
+      if (siteName && dup) { const pi = ctx.pis.find(x => x.site_name === dup.name); const no = pi?.project_number || dup.project_number || '工事番号なし'; errors.push(isTrashedSiteRow(dup) ? `${where}：${SITE_SAME_NAME_IN_TRASH}（${no} ${dup.name}）` : `${where}：同じ名前の現場があります：${no}（${dup.name}）`); }
       if (siteName && batchNames.has(nameKey(siteName))) errors.push(`${where}：同じ現場名を2回書いています（${siteName}）`);
       batchNames.add(nameKey(siteName));
       where = `案件 ${k + 1}件目（新規 ${siteName}）`;
@@ -3892,7 +3904,7 @@ async function saveProjectPaste(prep) {
     try {
       if (it.mode === 'new') {
         const created = await createSiteRecords(it.siteName, { throwOnError: true });
-        if (!created.ok) throw new Error(created.reason === 'duplicate' ? '同じ名前の現場があります' : '現場名がありません');
+        if (!created.ok) throw new Error(created.reason === 'duplicate' ? '同じ名前の現場があります' : created.reason === 'trashed' ? SITE_SAME_NAME_IN_TRASH : '現場名がありません');
         it.info = { ...it.info, projectNumber: created.projectNumber };
         it.projectNumber = created.projectNumber;
         try {
@@ -3989,7 +4001,13 @@ function exportBackupJson(ctx, exportedAt, list) {
   const rowsByName = new Map();
   ctx.sites.forEach(s => { const name = String(s?.name ?? ''); if (!name) return; const l = rowsByName.get(name); if (l) l.push(s); else rowsByName.set(name, [s]); });
   const names = [...rowsByName.keys()];
-  const projects = names.map(name => exportProjectJson(name, pisBySite.get(name) || null, reportsBySite.get(name) || [], exportedAt));
+  // ゴミ箱の現場（2026-12-07）も入れる（毎日のバックアップで「現場が減った」と誤報しないため）。_ref に trashed・deletedAt・deletedBy を付ける
+  const projects = names.map(name => {
+    const p = exportProjectJson(name, pisBySite.get(name) || null, reportsBySite.get(name) || [], exportedAt);
+    const trashRow = rowsByName.get(name).find(isTrashedSiteRow);
+    if (trashRow) Object.assign(p.project._ref, { trashed: true, deletedAt: trashRow.deleted_at, deletedBy: trashRow.deleted_by || '' });
+    return p;
+  });
   const errors = [];
   const notIncluded = [];
   rowsByName.forEach((rows, name) => {
@@ -4004,7 +4022,8 @@ function exportBackupJson(ctx, exportedAt, list) {
   // 現場の一覧（sites）に無い現場名の行は、画面にも出ず貼り戻しもできない。中身をそのまま残す
   ctx.pis.filter(p => !rowsByName.has(p.site_name)).forEach(row => notIncluded.push({ table: 'project_info', reason: '現場の一覧に無い現場名', label: `案件情報：${row.project_number || '工事番号なし'} ${row.site_name}`, row }));
   ctx.reports.filter(r => !rowsByName.has(r.site_name)).forEach(row => notIncluded.push({ table: 'reports', reason: '現場の一覧に無い現場名', label: `日報：${row.site_name} ${row.date}（id ${row.id}）`, row }));
-  const counts = { sites: projects.length, reports: projects.reduce((s, p) => s + p.reports.length, 0), miscItems: projects.reduce((s, p) => s + p.miscItems.length, 0) };
+  // sites・reports・miscItems はゴミ箱の現場も含めた数。trashed＝そのうちゴミ箱の現場の数
+  const counts = { sites: projects.length, trashed: projects.filter(p => p.project._ref.trashed).length, reports: projects.reduce((s, p) => s + p.reports.length, 0), miscItems: projects.reduce((s, p) => s + p.miscItems.length, 0) };
   return { version: PASTE_VERSION, type: 'backup', exportedAt, counts, errors, notIncluded, list, projects };
 }
 async function runExport(text, unitPricesByVendor) {
@@ -4041,9 +4060,10 @@ async function runExport(text, unitPricesByVendor) {
   const ctx = await loadPasteContext('date.asc,id.asc');
   const numberOf = name => (ctx.pis.find(p => p.site_name === name)?.project_number) || (ctx.sites.find(s => s.name === name)?.project_number) || '';
   const siteSummary = (name) => { const pi = ctx.pis.find(p => p.site_name === name); const info = pi ? projectInfoFromRow(pi, name) : normalizeProjectInfo({}, name); return { info, pi }; };
+  // list・project・month には、ゴミ箱の現場を出さない（backup だけに入れる）
   const listJson = () => {
     const seen = new Set();
-    const projects = ctx.sites.filter(s => { const k = String(s.name || '').trim().toLowerCase(); if (!k || seen.has(k)) return false; seen.add(k); return true; }).map(s => {
+    const projects = ctx.sites.filter(s => !isTrashedSiteRow(s)).filter(s => { const k = String(s.name || '').trim().toLowerCase(); if (!k || seen.has(k)) return false; seen.add(k); return true; }).map(s => {
       const { info } = siteSummary(s.name);
       return { projectNumber: numberOf(s.name), projectName: s.name, client: info.client || '', startDate: info.startDate || '', endDate: info.endDate || '', contractAmount: Number(info.contractAmount) || 0, additionalAmount: Number(info.additionalAmount) || 0, siteManager: info.siteManager || '', salesPerson: info.salesPerson || '', status: info.status };
     });
@@ -4058,7 +4078,7 @@ async function runExport(text, unitPricesByVendor) {
   }
   // month: その月の日報すべて（全現場）
   const from = `${q.month}-01`, to = `${q.month}-31`;
-  const inMonth = ctx.reports.filter(r => String(r.date || '') >= from && String(r.date || '') <= to);
+  const inMonth = ctx.reports.filter(r => String(r.date || '') >= from && String(r.date || '') <= to && !ctx.trashed.has(r.site_name));
   const names = [...new Set(inMonth.map(r => r.site_name))];
   const sites = names.map(name => {
     const { info } = siteSummary(name);
@@ -4187,7 +4207,7 @@ function ExportCard({ unitPricesByVendor }) {
     const s = JSON.stringify(r.json, null, 2);
     const j = r.json;
     const what = j.type === 'project' ? `${j.project.projectNumber} ${j.project._ref.projectName}・日報 ${j.reports.length}件` : j.type === 'month' ? `${j.month}・${j.siteCount}現場・日報 ${j.reportCount}件` : j.type === 'list' ? `現場 ${j.count}件`
-      : j.type === 'backup' ? `全件バックアップ：現場 ${j.counts.sites}件・日報 ${j.counts.reports}件・現場経費 ${j.counts.miscItems}行` : '選べる言葉の一覧';
+      : j.type === 'backup' ? `全件バックアップ：現場 ${j.counts.sites}件${j.counts.trashed ? `（うちゴミ箱 ${j.counts.trashed}件）` : ''}・日報 ${j.counts.reports}件・現場経費 ${j.counts.miscItems}行` : '選べる言葉の一覧';
     // バックアップの errors・notIncluded は、結果の欄にも出す
     const notes = j.type === 'backup' ? [...(j.errors.length ? ['気をつけること（errors）：', ...j.errors.map(e => `・${e}`)] : []), ...(j.notIncluded.length ? ['projects の外に、DB の行の中身ごと入れたもの（notIncluded・貼り戻しはできない）：', ...j.notIncluded.map(e => `・${e.label}（${e.reason}）`)] : [])] : [];
     setOut(s); setState({ status: 'ok', text: `書き出しました（${what}・${s.length.toLocaleString('ja-JP')} 文字）`, notes });
@@ -4256,7 +4276,9 @@ function PasteExportPanel({ unitPricesByVendor, currentUserId, selectedSite, onS
   );
 }
 
-function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo, onSave, onAddSite, onDeleteSite, onRenameSite, onNavigate, onSelectSite, onStatusChange, unitPricesByVendor = {}, currentUserId = '', onPasteSaved }) {
+// adminOnDevice：この端末に管理者のログインが残っているか（「ゴミ箱へ」と「貼り付け・書き出し（管理用）」はそのときだけ出す）
+// siteTrashOn：DB にゴミ箱の欄があるか（無いあいだは「ゴミ箱へ」を出さない）
+function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo, onSave, onAddSite, onTrashSite, adminOnDevice = false, siteTrashOn = false, onRenameSite, onNavigate, onSelectSite, onStatusChange, unitPricesByVendor = {}, currentUserId = '', onPasteSaved }) {
   const [showAddSite, setShowAddSite] = useState(false);
   const [newSiteName, setNewSiteName] = useState('');
   const [openCard, setOpenCard] = useState(null);
@@ -4289,11 +4311,23 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
     setTimeout(() => { setOpenCard(name); onSelectSite && onSelectSite(name); }, 300);
   };
 
-  const handleDeleteSite = (siteName) => {
-    if (!confirm(`現場「${siteName}」を削除しますか？\n関連するプロジェクト情報と日報もすべて削除されます。`)) return;
-    onDeleteSite(siteName);
-    if (openCard === siteName) setOpenCard(null);
+  // 現場をゴミ箱へ（管理者のログインが残っている端末だけ。完全には消さない）
+  const handleTrashSite = async (siteName) => {
+    const n = await countSiteReports(siteName);
+    const what = n == null ? '日報・案件情報' : `日報${n}枚・案件情報`;
+    if (!confirm(`『${siteName}』をゴミ箱に入れますか？\n${what}もいっしょに隠れます。\n管理者ページの『ゴミ箱』から、いつでも元に戻せます。`)) return;
+    const ok = await onTrashSite(siteName);
+    if (ok && openCard === siteName) setOpenCard(null);
   };
+  // 「削除」ボタンがあった所に出すもの：管理者の端末は「ゴミ箱へ」、職長の端末は小さく1行
+  const trashButton = (site, padding, radius) => (adminOnDevice && siteTrashOn) ? (
+    <button id="site-trash" data-site={site.name} onClick={() => handleTrashSite(site.name)} style={{ flex:1, padding, background:'rgba(239,68,68,0.1)', border:'1px solid rgba(239,68,68,0.2)', color:'#f87171', borderRadius:radius, fontSize:13, fontWeight:700, cursor:'pointer', whiteSpace:'nowrap', fontFamily:'inherit' }}>ゴミ箱へ</button>
+  ) : null;
+  const trashNote = (adminOnDevice && siteTrashOn) ? null : (
+    <div id="site-trash-note" style={{ marginTop:6, fontSize:11, color:'rgba(255,255,255,0.45)', textAlign:'right', lineHeight:1.5 }}>
+      {adminOnDevice ? 'ゴミ箱の欄がまだDBにないため、「ゴミ箱へ」は使えません' : '現場を消したいときは、管理者に連絡してください'}
+    </div>
+  );
 
   const toggleDisposalSite = (site) => {
     const cur = projectInfo.contractedDisposalSites || [];
@@ -5046,8 +5080,9 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                           <button onClick={async()=>{ await onSave(true); onNavigate('order_pdf'); }} style={{ flex:2, padding:'13px', background:'#991B1B', border:'none', color:'#fff', borderRadius:10, fontSize:13, fontWeight:700, cursor:'pointer', display:'flex', alignItems:'center', justifyContent:'center', gap:6 }}>
                             <FileText className="w-4 h-4" />受注表PDF
                           </button>
-                          <button onClick={()=>handleDeleteSite(site.name)} style={{ flex:1, padding:'13px', background:'rgba(239,68,68,0.1)', border:'1px solid rgba(239,68,68,0.2)', color:'#f87171', borderRadius:10, fontSize:13, fontWeight:700, cursor:'pointer' }}>削除</button>
+                          {trashButton(site, '13px', 10)}
                         </div>
+                        {trashNote}
 
                           </>
                         )}
@@ -5066,8 +5101,9 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                             style={{ flex:3, padding:'12px', background:'linear-gradient(135deg,#2563EB,#4f46e5)', border:'none', color:'#fff', borderRadius:9, fontSize:13, fontWeight:700, cursor:'pointer' }}>
                             この現場を選択して編集
                           </button>
-                          <button onClick={()=>handleDeleteSite(site.name)} style={{ flex:1, padding:'12px', background:'rgba(239,68,68,0.1)', border:'1px solid rgba(239,68,68,0.2)', color:'#f87171', borderRadius:9, fontSize:13, fontWeight:700, cursor:'pointer' }}>削除</button>
+                          {trashButton(site, '12px', 9)}
                         </div>
+                        {trashNote}
                       </div>
                     )}
                   </div>
@@ -5099,8 +5135,8 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
           </div>
         )}
 
-        {/* 貼り付け・書き出し（管理用。閉じた状態で一番下に置く） */}
-        <PasteExportPanel unitPricesByVendor={unitPricesByVendor} currentUserId={currentUserId} selectedSite={selectedSite} onSaved={onPasteSaved} />
+        {/* 貼り付け・書き出し（管理用。閉じた状態で一番下に置く）。管理者のログインが残っている端末だけ（2026-12-07） */}
+        {adminOnDevice && <PasteExportPanel unitPricesByVendor={unitPricesByVendor} currentUserId={currentUserId} selectedSite={selectedSite} onSaved={onPasteSaved} />}
       </div>
     </div>
   );
@@ -10841,6 +10877,7 @@ const ADMIN_MENU = [
   { id: 'meeting', label: '売上・粗利', Icon: BarChart3 }, // 2026-12 画面の名前を「会議用」から「売上・粗利」に（id は meeting のまま）
   { id: 'sga', label: '販管費・営業利益', Icon: TrendingUp },
   { id: 'analysis', label: '現場分析', Icon: Activity },
+  { id: 'trash', label: 'ゴミ箱', Icon: Trash2 }, // 2026-12-07 現場のゴミ箱（元に戻すだけ。完全に消すボタンは置かない）
 ];
 function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwitchToCompany, onAddCompanyLogin, appUpdate = null }) {
   const today = React.useMemo(() => new Date(), []);
@@ -10848,7 +10885,8 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
   const [menu, setMenu] = useState('meeting');
   const [month, setMonth] = useState(() => shiftMonth(monthOfDate(today), -1)); // はじめは前月
   const [scope, setScope] = useState('month'); // 顧客別・担当者別：'month'（選んだ月）／'ytd'（年累計）
-  const [data, setData] = useState({ loading: true, error: '', projects: [], reports: [], aliases: [], aliasError: '' });
+  // sites＝現場の一覧（ゴミ箱の印を読む）。projects・reports はゴミ箱の現場も含めた全部（数字に使うときに外す）
+  const [data, setData] = useState({ loading: true, error: '', sites: [], projects: [], reports: [], aliases: [], aliasError: '' });
   const [admin, setAdmin] = useState({ loading: true, error: '', closings: [], sga: [] });
   const [busy, setBusy] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
@@ -10873,12 +10911,13 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
   // 案件・日報・顧客の表示名：アプリの鍵（anon）で読む（職長の画面と同じ接続）
   const loadData = useCallback(async () => {
     try {
-      const [projects, reports, aliasRows] = await Promise.all([
+      const [projects, reports, aliasRows, sites] = await Promise.all([
         loadAllRowsForSales('project_info', '*', 'site_name.asc'),
         loadAllRowsForSales('reports', 'id,site_name,date,work_details,waste_items,scrap_items', 'id.asc'),
         sb('client_aliases').select('select=client,display_name&order=client.asc').catch(() => null),
+        loadAllRowsForSales('sites', '*', 'created_at.asc'), // ゴミ箱の欄が無い（SQL の前）ときも読めるように * で読む
       ]);
-      setData({ loading: false, error: '', projects, reports, aliases: Array.isArray(aliasRows) ? aliasRows : [], aliasError: Array.isArray(aliasRows) ? '' : '顧客の表示名の表を読めませんでした（発注者の名前のまま出しています）' });
+      setData({ loading: false, error: '', sites, projects, reports, aliases: Array.isArray(aliasRows) ? aliasRows : [], aliasError: Array.isArray(aliasRows) ? '' : '顧客の表示名の表を読めませんでした（発注者の名前のまま出しています）' });
     } catch (e) {
       setData(d => ({ ...d, loading: false, error: e?.message || String(e) }));
     }
@@ -10898,7 +10937,33 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
   }, []);
   useEffect(() => { loadData(); loadAdmin(); }, [loadData, loadAdmin]);
 
-  const book = React.useMemo(() => buildSalesBook({ projects: data.projects, reports: data.reports, aliases: data.aliases, today }), [data, today]);
+  // ゴミ箱の現場（2026-12-07）の案件・日報は、売上・粗利・現場分析に数えない（確定した月は確定したときの数字のまま）
+  const trashedNames = React.useMemo(() => trashedSiteNames(data.sites), [data.sites]);
+  const book = React.useMemo(() => buildSalesBook({
+    projects: data.projects.filter(p => !trashedNames.has(p.site_name)),
+    reports: data.reports.filter(r => !trashedNames.has(r.site_name)),
+    aliases: data.aliases, today,
+  }), [data, trashedNames, today]);
+  // ゴミ箱の一覧（同じ名前の行は1つにまとめる。新しく消した順）
+  const trashReady = siteTrashReady(data.sites);
+  const trashRows = React.useMemo(() => {
+    const groups = new Map();
+    data.sites.filter(isTrashedSiteRow).forEach(s => {
+      const k = siteNameKey(s.name);
+      const g = groups.get(k) || { key: k, name: String(s.name ?? ''), names: new Set(), deletedAt: '', deletedBy: '', siteNumber: '' };
+      g.names.add(String(s.name ?? ''));
+      if (!g.deletedAt || Date.parse(s.deleted_at) > Date.parse(g.deletedAt)) { g.deletedAt = s.deleted_at; g.deletedBy = s.deleted_by || ''; }
+      if (!g.siteNumber) g.siteNumber = s.project_number || '';
+      groups.set(k, g);
+    });
+    return [...groups.values()].map(g => ({
+      ...g,
+      projectNumber: data.projects.find(p => g.names.has(p.site_name))?.project_number || g.siteNumber,
+      reportCount: data.reports.filter(r => g.names.has(r.site_name)).length,
+    })).sort((a, b) => (Date.parse(b.deletedAt) || 0) - (Date.parse(a.deletedAt) || 0) || a.name.localeCompare(b.name, 'ja'));
+  }, [data]);
+  const [trashBusy, setTrashBusy] = useState('');
+  const [trashMsg, setTrashMsg] = useState('');
   const closingMap = React.useMemo(() => new Map(admin.closings.map(c => [c.year_month, c])), [admin.closings]);
   const sgaByMonth = React.useMemo(() => {
     const m = new Map();
@@ -11001,6 +11066,21 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
     } finally { setBusy(false); }
   };
 
+  // ---------- ゴミ箱：元に戻す（管理者の接続。完全に消すボタンは置かない） ----------
+  const restoreSite = async (row) => {
+    if (trashBusy) return;
+    if (!window.confirm(`『${row.name}』を元に戻します。\n日報${row.reportCount}枚も元どおり見えるようになります。`)) return;
+    setTrashBusy(row.key); setTrashMsg('');
+    try {
+      await setSiteTrash(row.name, false);
+      await loadData();
+      setTrashMsg(`「${row.name}」を元に戻しました。職長の画面では、読み直す（更新する）と出てきます。`);
+    } catch (e) {
+      if (e instanceof AdminAuthError) { endSession(e); return; }
+      window.alert(`❌ 元に戻せませんでした\n${e?.message || e}`);
+    } finally { setTrashBusy(''); }
+  };
+
   // ---------- 顧客の表示名（client_aliases。アプリの鍵で読み書き） ----------
   const rawClients = React.useMemo(() => [...new Set(data.projects.map(d => String(d.client ?? '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ja')), [data.projects]);
   const aliasOf = (c) => (data.aliases.find(a => String(a.client).trim() === c)?.display_name || '');
@@ -11047,14 +11127,14 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
         <button aria-label="メニュー" onClick={() => setMobileMenuOpen(true)} style={{ background: 'transparent', border: 'none', color: DASH.text, cursor: 'pointer', padding: 4, display: 'flex' }}><Menu size={24} /></button>
       )}
       <h1 style={{ fontSize: isMobile ? 18 : 26, fontWeight: 800, margin: 0, color: DASH.text, flex: isMobile ? '1 1 auto' : '0 0 auto' }}>{title}</h1>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginLeft: isMobile ? 0 : 'auto' }}>
+      {menu !== 'trash' && <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginLeft: isMobile ? 0 : 'auto' }}>
         {monthSelect}
         {menu !== 'analysis' && <DashBadge confirmed={view.confirmed} closing={view.closing} />}
         {isTrial && <span id="dash-trial" style={{ fontSize: 12, fontWeight: 700, color: DASH.yellow, border: '1px solid rgba(248,181,0,0.5)', borderRadius: 99, padding: '1px 9px' }}>試験運用・参考値</span>}
         {menu !== 'analysis' && (view.confirmed
           ? <button id="dash-unconfirm" onClick={unconfirmMonth} disabled={!adminReady || busy} style={dashButton(adminReady && !busy)}>確定を外す</button>
           : <button id="dash-confirm" onClick={confirmMonth} disabled={!adminReady || busy} style={dashButton(adminReady && !busy)}>この月を確定する</button>)}
-      </div>
+      </div>}
     </div>
   );
 
@@ -11520,6 +11600,62 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
     </>
   );
 
+  // ---------- ゴミ箱（id trash。2026-12-07） ----------
+  const trashPage = (
+    <div id="trash-page" style={card}>
+      <h2 style={cardTitle}>ゴミ箱の現場</h2>
+      <div style={{ fontSize: isMobile ? 12 : 13, color: DASH.sub, marginTop: 6, lineHeight: 1.65 }}>
+        {'設定・編集の「ゴミ箱へ」で入れた現場です。案件情報と日報は消えずに残っていて、「元に戻す」で元どおりになります。ゴミ箱の現場は、職長の画面・売上・粗利・現場分析・書き出し（全件バックアップのほか）に出ません。'}
+      </div>
+      {trashMsg && <div id="trash-message" role="status" style={{ marginTop: 12, fontSize: 13, fontWeight: 700, color: '#4ade80' }}>{trashMsg}</div>}
+      {!trashReady ? (
+        <div id="trash-unavailable" style={{ marginTop: 14, fontSize: 14, color: DASH.orange }}>ゴミ箱の欄がまだDBにありません（docs/sql/20261207_sites_trash.sql を流すと使えます）</div>
+      ) : trashRows.length === 0 ? (
+        <div id="trash-empty" style={{ marginTop: 14, padding: '22px 0', textAlign: 'center', fontSize: 15, color: DASH.sub }}>ゴミ箱は空です</div>
+      ) : isMobile ? (
+        // スマホ：1件ずつのカード（表だと「元に戻す」が横にはみ出すため）
+        <div id="trash-list" style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {trashRows.map((r, i) => (
+            <div key={r.key} data-site={r.name} style={{ background: DASH.inner, border: `1px solid ${DASH.line}`, borderRadius: 10, padding: '10px 12px', display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 12, color: DASH.sub }}>{r.projectNumber || '工事番号なし'}</div>
+                <div style={{ fontSize: 15, fontWeight: 700, lineHeight: 1.35, overflowWrap: 'anywhere' }}>{r.name}</div>
+                <div style={{ fontSize: 12, color: DASH.sub, marginTop: 3, lineHeight: 1.5, overflowWrap: 'anywhere' }}>
+                  {jstDateTimeText(r.deletedAt) || '—'}・{r.deletedBy || '—'}・日報{r.reportCount}枚
+                </div>
+              </div>
+              <button id={`trash-restore-${i}`} data-site={r.name} onClick={() => restoreSite(r)} disabled={!!trashBusy}
+                style={{ ...dashButton(!trashBusy), padding: '8px 12px', flexShrink: 0, whiteSpace: 'nowrap' }}>{trashBusy === r.key ? '戻しています…' : '元に戻す'}</button>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div style={{ overflowX: 'auto', marginTop: 14 }}>
+          <table id="trash-table" style={{ borderCollapse: 'collapse', width: '100%', minWidth: 640, color: DASH.text }}>
+            <thead><tr>
+              <th style={{ ...dashTh, ...dashLeft }}>工事番号</th><th style={{ ...dashTh, ...dashLeft }}>現場名</th>
+              <th style={{ ...dashTh, ...dashLeft }}>消した日時</th><th style={{ ...dashTh, ...dashLeft }}>消した人</th>
+              <th style={dashTh}>日報</th><th style={dashTh} />
+            </tr></thead>
+            <tbody>{trashRows.map((r, i) => (
+              <tr key={r.key} data-site={r.name}>
+                <td style={{ ...dashTd, ...dashLeft }}>{r.projectNumber || '—'}</td>
+                <td style={{ ...dashTd, ...dashLeft, whiteSpace: 'normal', minWidth: 160 }}>{r.name}</td>
+                <td style={{ ...dashTd, ...dashLeft }}>{jstDateTimeText(r.deletedAt) || '—'}</td>
+                <td style={{ ...dashTd, ...dashLeft, maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }} title={r.deletedBy}>{r.deletedBy || '—'}</td>
+                <td style={dashTd}>{r.reportCount}枚</td>
+                <td style={dashTd}>
+                  <button id={`trash-restore-${i}`} data-site={r.name} onClick={() => restoreSite(r)} disabled={!!trashBusy}
+                    style={{ ...dashButton(!trashBusy), padding: '6px 12px' }}>{trashBusy === r.key ? '戻しています…' : '元に戻す'}</button>
+                </td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div style={{ background: DASH.bg, color: DASH.text, minHeight: '100vh', fontFamily: "'Inter', -apple-system, 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', sans-serif" }}>
       {isMobile && mobileMenuOpen && <div onClick={() => setMobileMenuOpen(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', zIndex: 9 }} />}
@@ -11560,6 +11696,7 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
           {!data.loading && !data.error && menu === 'meeting' && meeting}
           {!data.loading && !data.error && menu === 'analysis' && analysis}
           {!data.loading && !data.error && menu === 'sga' && sgaPage}
+          {!data.loading && !data.error && menu === 'trash' && trashPage}
         </div>
       </main>
     </div>
@@ -12118,6 +12255,54 @@ const projectInfoToColumns = (projectInfo, siteName, contractTypeValue) => ({
     updated_at: new Date().toISOString(),
 });
 
+// ========== 現場のゴミ箱（2026-12-07） ==========
+// sites の deleted_at が入っている行＝ゴミ箱の現場。職長の画面・管理者ページの数字・書き出し（backup 以外）・貼り付けに出さない。
+// 案件情報（project_info）・日報（reports）は消さずに残し、管理者ページの「ゴミ箱」から元に戻せる。
+// 完全に消すボタンも、自動で完全に消す仕組みも置かない（2026-12-07 西さんの決定）。
+// 欄（deleted_at・deleted_by）は docs/sql/20261207_sites_trash.sql で足す。欄が無いあいだは「ゴミ箱なし」として今までどおり動く（ゴミ箱へ・元に戻すは出さない）
+// ゴミ箱へ・元に戻すは、管理者の接続（adminRest）で書く。同じ名前（大文字・小文字と前後の空白は区別しない）の行はまとめて動かす
+const siteNameKey = (name) => String(name ?? '').trim().toLowerCase();
+const isTrashedSiteRow = (row) => !!(row && row.deleted_at);
+// sites の行にゴミ箱の欄があるか（SQL を流す前は無い）
+const siteTrashReady = (rows) => Array.isArray(rows) && rows.length > 0 && Object.prototype.hasOwnProperty.call(rows[0], 'deleted_at');
+// ゴミ箱の現場名（案件情報・日報は現場名でつながるので、名前で外す）
+const trashedSiteNames = (rows) => new Set((rows || []).filter(isTrashedSiteRow).map(s => String(s.name ?? '')));
+const SITE_SAME_NAME_IN_TRASH = 'ゴミ箱に同じ名前の現場があります。管理者ページのゴミ箱から戻してください';
+const SITE_IN_TRASH = 'ゴミ箱にある現場です。先に戻してください';
+// 日本時間の「2026/12/7 16:05」
+const jstDateTimeText = (iso) => {
+  const t = Date.parse(iso || '');
+  if (!Number.isFinite(t)) return '';
+  const d = new Date(t + 9 * 3600e3);
+  return `${d.getUTCFullYear()}/${d.getUTCMonth() + 1}/${d.getUTCDate()} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+};
+// その現場の日報の枚数（読めなければ null）
+async function countSiteReports(siteName) {
+  try {
+    const rows = await sb('reports').select(`select=id&site_name=eq.${encodeURIComponent(siteName)}`);
+    return Array.isArray(rows) ? rows.length : null;
+  } catch { return null; }
+}
+// 現場をゴミ箱へ入れる（trash: true）・元に戻す（trash: false）。失敗したら Error（ログインが切れたら AdminAuthError）を投げる
+async function setSiteTrash(siteName, trash) {
+  const session = adminAuth.current();
+  if (!session) throw new AdminAuthError('管理者のログインが切れました。ログインし直してください');
+  const rows = await loadAllRowsForSales('sites', '*', 'created_at.asc');
+  if (!siteTrashReady(rows)) throw new Error('ゴミ箱の欄がまだDBにありません（docs/sql/20261207_sites_trash.sql を流すと使えます）');
+  const key = siteNameKey(siteName);
+  const same = rows.filter(s => siteNameKey(s.name) === key);
+  const targets = same.filter(s => isTrashedSiteRow(s) !== trash);
+  if (!same.length) throw new Error(`現場「${siteName}」が見つかりません（ほかの端末で名前が変わったかもしれません。画面を読み直してください）`);
+  if (trash && !targets.length) throw new Error(`現場「${siteName}」は、もうゴミ箱に入っています`);
+  if (!trash && !targets.length) throw new Error(`現場「${siteName}」は、ゴミ箱に入っていません`);
+  if (!trash && same.some(s => !isTrashedSiteRow(s))) throw new Error(`同じ名前のふつうの現場があるので、戻せません（${siteName}）`);
+  const body = trash ? { deleted_at: new Date().toISOString(), deleted_by: session.email || '' } : { deleted_at: null, deleted_by: null };
+  const ids = targets.map(s => s.id);
+  const updated = await adminRest('sites', { method: 'PATCH', query: `id=in.(${ids.map(encodeURIComponent).join(',')})`, body, prefer: 'return=representation' });
+  if (!Array.isArray(updated) || updated.length !== ids.length) throw new Error(`書き換えられたのは ${Array.isArray(updated) ? updated.length : 0} 行でした（${ids.length} 行のはず）。画面を読み直して確かめてください`);
+  return { count: ids.length };
+}
+
 // 工事番号を決める（今年の番号のいちばん大きいもの＋1。例 2026-141）
 async function generateProjectNumber() {
   const currentYear = new Date().getFullYear();
@@ -12129,18 +12314,21 @@ async function generateProjectNumber() {
 
 // 現場を新しく登録する（sites と project_info に1行ずつ）。同じ名前（大文字・小文字と前後の空白は区別しない）があれば登録しない。
 // 設定・編集の「新規現場を追加」と、案件の貼り付けで共通。throwOnError: 登録に失敗したら例外にする（貼り付けで使う）
-// 戻り値: { ok: true, name, projectNumber } / { ok: false, reason: 'empty' | 'duplicate', name, existing }
+// ゴミ箱の現場と同じ名前のときも登録しない（reason 'trashed'。ゴミ箱から戻してもらう）
+// 戻り値: { ok: true, name, projectNumber } / { ok: false, reason: 'empty' | 'duplicate' | 'trashed', name, existing }
 async function createSiteRecords(siteName, { throwOnError = false } = {}) {
   const insertRow = (table, row) => (throwOnError ? sb(table).insertOrThrow(row) : sb(table).insert(row));
   const normalizedName = String(siteName || '').trim();
   if (!normalizedName) return { ok: false, reason: 'empty', name: normalizedName };
 
   const existingSites = await sb('sites').select();
-  const duplicate = (Array.isArray(existingSites) ? existingSites : []).find(s => {
-    const current = String(s?.name ?? '').trim().toLowerCase();
+  const sameName = (Array.isArray(existingSites) ? existingSites : []).filter(s => {
+    const current = siteNameKey(s?.name);
     return current && current === normalizedName.toLowerCase();
   });
+  const duplicate = sameName.find(s => !isTrashedSiteRow(s));
   if (duplicate) return { ok: false, reason: 'duplicate', name: normalizedName, existing: duplicate };
+  if (sameName.length) return { ok: false, reason: 'trashed', name: normalizedName, existing: sameName[0] };
 
   const projectNumber = await generateProjectNumber();
   await insertRow('sites', { name: normalizedName, project_number: projectNumber, status: '着工前・進行中' });
@@ -12212,6 +12400,11 @@ export default function LOGIOApp() {
   const [reloading, setReloading] = useState(false);
   const [lockStatus, setLockStatus] = useState(null);
   const [sitesReady, setSitesReady] = useState(false);
+  // 現場のゴミ箱（2026-12-07）：sites にゴミ箱の欄があるか（SQL を流す前は false。そのあいだは「ゴミ箱へ」を出さない）
+  const [siteTrashOn, setSiteTrashOn] = useState(false);
+  // この端末に管理者のログインが残っているか（「ゴミ箱へ」と「貼り付け・書き出し（管理用）」を出すかどうか）。描くたびに読み直す
+  const [, setAdminCheckTick] = useState(0);
+  const adminOnDevice = !!savedAdminLogin();
 
   useEffect(() => {
     const vp = document.querySelector('meta[name="viewport"]');
@@ -12244,8 +12437,10 @@ export default function LOGIOApp() {
     try {
       const data = await sb('sites').select('order=created_at.asc');
       if (Array.isArray(data)) {
+        setSiteTrashOn(siteTrashReady(data));
         const seenNames = new Set();
-        const dedupedSites = data.filter(s => {
+        // ゴミ箱の現場は出さない（同じ名前の行をまとめる前に外す）
+        const dedupedSites = data.filter(s => !isTrashedSiteRow(s)).filter(s => {
           const key = String(s?.name ?? '').trim().toLowerCase();
           if (!key || seenNames.has(key)) return false;
           seenNames.add(key);
@@ -12393,6 +12588,10 @@ export default function LOGIOApp() {
         alert('現場名を入力してください');
         return false;
       }
+      if (!created.ok && created.reason === 'trashed') {
+        alert(`${SITE_SAME_NAME_IN_TRASH}\n（${created.name}）`);
+        return false;
+      }
       if (!created.ok) {
         alert(`同じ現場名は登録できません: ${created.name}`);
         return false;
@@ -12406,22 +12605,42 @@ export default function LOGIOApp() {
     } catch (error) { console.error(error); alert('❌ 現場の追加に失敗しました'); return false; }
   };
 
-  const handleDeleteSite = async (siteName) => {
+  // 現場をゴミ箱へ（2026-12-07。前は sites・project_info・reports を完全に消していた）。
+  // sites の行に印（deleted_at・deleted_by）を付けるだけで、案件情報・日報は消さない。管理者のログインが残っている端末だけで使う
+  const handleTrashSite = async (siteName) => {
     try {
-      await sb('sites').delete(`name=eq.${encodeURIComponent(siteName)}`);
-      await sb('project_info').delete(`site_name=eq.${encodeURIComponent(siteName)}`);
-      await sb('reports').delete(`site_name=eq.${encodeURIComponent(siteName)}`);
-      // site_locks: その現場の入力中ロックも消す（失敗しても削除は成功扱い）
-      await siteLocks.removeSite(siteName);
-      setSites(prev => prev.filter(s => s.name !== siteName));
-      if (selectedSite === siteName) { setSelectedSite(''); setLockStatus(null); }
-      alert(`✅ 現場「${siteName}」を削除しました`);
-    } catch (error) { alert('❌ 現場の削除に失敗しました'); }
+      await setSiteTrash(siteName, true);
+    } catch (error) {
+      if (error instanceof AdminAuthError) {
+        alert(`❌ ゴミ箱に入れられませんでした\n${error.message}`);
+        setAdminCheckTick(t => t + 1); // ログインが消えていれば「ゴミ箱へ」を引っ込める
+        return false;
+      }
+      alert(`❌ ゴミ箱に入れられませんでした\n${error?.message || error}`);
+      return false;
+    }
+    // site_locks: その現場の入力中ロックも消す（失敗してもゴミ箱へは成功扱い）
+    await siteLocks.removeSite(siteName);
+    setSites(prev => prev.filter(s => siteNameKey(s.name) !== siteNameKey(siteName)));
+    if (selectedSite === siteName) { setSelectedSite(''); setLockStatus(null); }
+    alert(`✅ 現場「${siteName}」をゴミ箱に入れました\n管理者ページの「ゴミ箱」から元に戻せます`);
+    return true;
   };
 
   const handleRenameSite = async (oldName, newName) => {
     if (!newName.trim() || newName.trim() === oldName) return;
     const n = newName.trim();
+    // ほかの現場（ゴミ箱の現場も）と同じ名前には変えない（大文字・小文字と前後の空白は区別しない）
+    // 同じ名前に変えると、2つの現場の日報が混ざり、案件情報は片方だけ残ってしまうため
+    try {
+      const list = await sb('sites').select(); // 全部の欄（ゴミ箱の欄が無い SQL の前でも読めるように）
+      if (!Array.isArray(list)) throw new Error('現場の一覧を読み込めませんでした');
+      const clash = list.find(s => s.name !== oldName && siteNameKey(s.name) === siteNameKey(n));
+      if (clash) {
+        alert(isTrashedSiteRow(clash) ? `❌ 現場名を変えられません\n${SITE_SAME_NAME_IN_TRASH}\n（${clash.name}）` : `❌ 現場名を変えられません\n同じ名前の現場がもうあります（${clash.name}）`);
+        return;
+      }
+    } catch (error) { console.error(error); alert(`❌ 現場名の変更に失敗しました\n${error?.message || error}`); return; }
     try {
       // sites テーブル更新
       await sb('sites').update({ name: n }, `name=eq.${encodeURIComponent(oldName)}`);
@@ -12875,7 +13094,7 @@ export default function LOGIOApp() {
               appUpdate={appUpdate}
             />
           )}
-          {currentPage === 'settings' && <ProjectSettingsPage sites={sites} selectedSite={selectedSite} projectInfo={projectInfo} setProjectInfo={setProjectInfo} onSave={handleSaveProject} onAddSite={handleAddSite} onDeleteSite={handleDeleteSite} onRenameSite={handleRenameSite} onNavigate={handleNavigate} onSelectSite={handleSelectSite} onStatusChange={handleStatusChange} unitPricesByVendor={unitPricesByVendor} currentUserId={currentUser?.userId || ''} onPasteSaved={handlePasteSaved} />}
+          {currentPage === 'settings' && <ProjectSettingsPage sites={sites} selectedSite={selectedSite} projectInfo={projectInfo} setProjectInfo={setProjectInfo} onSave={handleSaveProject} onAddSite={handleAddSite} onTrashSite={handleTrashSite} adminOnDevice={adminOnDevice} siteTrashOn={siteTrashOn} onRenameSite={handleRenameSite} onNavigate={handleNavigate} onSelectSite={handleSelectSite} onStatusChange={handleStatusChange} unitPricesByVendor={unitPricesByVendor} currentUserId={currentUser?.userId || ''} onPasteSaved={handlePasteSaved} />}
           {currentPage === 'input' && (
             <ReportInputPage
               key={editingReport ? editingReport.id : 'new'}

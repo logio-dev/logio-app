@@ -1067,14 +1067,17 @@ const isNoticeNew = (newFrom, today = new Date()) => {
   return days >= 0 && days < NOTICE_NEW_DAYS;
 };
 
-function HomeNotices() {
+function HomeNotices({ update = null }) {
   const [expanded, setExpanded] = useState(false);
   const notices = normalizeNotices(NOTICES);
-  if (notices.length === 0) return null; // 0件ならお知らせ欄そのものを出さない
+  // 新しい版の帯は、お知らせが0件でも出す（そのときは帯だけ。お知らせ欄の枠は出さない）
+  if (notices.length === 0) return update ? <AppUpdateBanner update={update} id="notice-update-banner" margin="0 0 16px" /> : null;
   const collapsible = notices.length > NOTICE_SHOW_FIRST;
   const shown = collapsible && !expanded ? notices.slice(0, NOTICE_SHOW_FIRST) : notices;
   return (
     <section aria-label="お知らせ" className="mb-4" style={{ background:'#fff', borderRadius:18, padding:'14px 16px', border:'0.5px solid #E8E8E8', boxShadow:'0 2px 8px rgba(0,0,0,0.06)' }}>
+      {/* 新しい版が出ていれば、お知らせ欄のいちばん上に黄色の帯（欄の幅いっぱい） */}
+      <AppUpdateBanner update={update} id="notice-update-banner" margin="-14px -16px 12px" radius="18px 18px 0 0" />
       <p style={{ fontSize:9, fontWeight:700, color:'#1E3A5F', letterSpacing:'.1em', marginBottom:5 }}>NOTICE</p>
       <h2 style={{ fontSize:15, fontWeight:800, color:'#111', marginBottom:4 }}>お知らせ</h2>
       <ul style={{ listStyle:'none', margin:0, padding:0 }}>
@@ -1099,6 +1102,68 @@ function HomeNotices() {
         </button>
       )}
     </section>
+  );
+}
+
+// ========== 新しい版のお知らせ（本番に出すたびに自動で出る。notices.js に書く必要はない） ==========
+// 版の目印はビルドのたびに vite.config.js が作り、アプリの中（__APP_VERSION__）と /version.json の両方に入れる。
+// 開いたままの古い画面は /version.json を読み、自分の版と違えば帯を出す。
+// 読み込み直すのは「更新する」を押したときだけ（自動では読み込み直さない）。日報の入力中の画面には帯を出さない
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '';
+const APP_UPDATE_CHECK_MS = 10 * 60 * 1000; // 開いたままなら10分ごとに確かめる
+const APP_UPDATE_TIMEOUT_MS = 10000;        // これだけ待っても読めなければあきらめる（何も出さない）
+
+// 確かめるのは、アプリを開いたとき・別のアプリから戻ってきたとき・開いたままなら10分ごと。
+// 新しい版があれば { version, date } を返す。無ければ null
+function useAppUpdate() {
+  const [update, setUpdate] = useState(null);
+  useEffect(() => {
+    if (!APP_VERSION) return undefined;
+    let alive = true, busy = false;
+    const check = async () => {
+      if (busy || document.visibilityState === 'hidden') return;
+      busy = true;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), APP_UPDATE_TIMEOUT_MS);
+      try {
+        const res = await fetch(`/version.json?t=${Date.now()}`, { cache: 'no-store', signal: ctrl.signal });
+        const info = res.ok ? await res.json() : null;
+        const version = typeof info?.version === 'string' ? info.version.trim() : '';
+        if (!alive || !version) return;
+        const date = typeof info.date === 'string' ? info.date.trim() : '';
+        setUpdate(prev => version === APP_VERSION ? null
+          : prev && prev.version === version && prev.date === date ? prev : { version, date });
+      } catch {
+        // 電波が無いなどで読めなかったときは何もしない（エラーも出さない）
+      } finally {
+        clearTimeout(timer);
+        busy = false;
+      }
+    };
+    check();
+    const onVisible = () => { if (document.visibilityState === 'visible') check(); };
+    document.addEventListener('visibilitychange', onVisible);
+    const interval = setInterval(check, APP_UPDATE_CHECK_MS);
+    return () => { alive = false; document.removeEventListener('visibilitychange', onVisible); clearInterval(interval); };
+  }, []);
+  return update;
+}
+
+// 黄色の帯「アップデートがあります（2026.12.7）　[更新する]」。日付は新しい版をビルドした日（日本時間）
+// 幅360のスマホでも1行に収まる大きさにしてある（管理者ページは small で、ひとまわり小さく）
+function AppUpdateBanner({ update, id, small = false, margin = small ? '0 0 14px' : '0 0 12px', radius = small ? 8 : 12 }) {
+  if (!update) return null;
+  return (
+    <div id={id} role="status" data-version={update.version}
+      style={{ display:'flex', alignItems:'center', gap:6, background:'#FFC400', color:'#000', borderRadius: radius, padding: small ? '3px 4px 3px 12px' : '6px 5px 6px 12px', margin }}>
+      <span style={{ flex:1, minWidth:0, fontSize: small ? 12 : 12.5, fontWeight:700, lineHeight:1.4 }}>
+        アップデートがあります{update.date ? `（${update.date}）` : ''}
+      </span>
+      <button id={`${id}-reload`} onClick={() => window.location.reload()}
+        style={{ flexShrink:0, whiteSpace:'nowrap', background:'#fff', color:'#000', border:'none', borderRadius: small ? 6 : 8, padding: small ? '4px 10px' : '6px 10px', fontSize: small ? 11.5 : 12.5, fontWeight:800, lineHeight:1.2, cursor:'pointer', fontFamily:'inherit' }}>
+        更新する
+      </button>
+    </div>
   );
 }
 
@@ -1244,7 +1309,7 @@ function ThemeStopButton({ onStop, floating = false }) {
 }
 
 // ========== HomePage ==========
-function HomePage({ sites, selectedSite, onSelectSite, onNavigate, totals, projectInfo, reports, lockStatus, currentUserId, sitesReady, currentPage, onViewPdf, themeSong }) {
+function HomePage({ sites, selectedSite, onSelectSite, onNavigate, totals, projectInfo, reports, lockStatus, currentUserId, sitesReady, currentPage, onViewPdf, themeSong, appUpdate = null }) {
   const [financeOpen, setFinanceOpen] = useState(false);
   const [chartOpen, setChartOpen] = useState(false);
   const [wasteOpen, setWasteOpen] = useState(false);
@@ -1439,6 +1504,9 @@ function HomePage({ sites, selectedSite, onSelectSite, onNavigate, totals, proje
 
       {/* ★ コンテンツ: max-w-2xl(672px) + px-4(16px) */}
       <div className="max-w-2xl mx-auto px-5 pt-3 pb-5 w-full" style={{ flex:1, paddingBottom: 'calc(240px + env(safe-area-inset-bottom, 0px))', background:'#F5F7FA' }}>
+
+        {/* ★ 新しい版の帯（現場を選んだあとのホーム。現場を選ぶ前はお知らせ欄のいちばん上に出す） */}
+        {selectedSite && <AppUpdateBanner update={appUpdate} id="home-update-banner" margin="0 0 12px" />}
 
         {/* 現場セレクター */}
         <div className="relative mb-5" ref={dropdownRef}>
@@ -1753,8 +1821,8 @@ function HomePage({ sites, selectedSite, onSelectSite, onNavigate, totals, proje
           </div>
         )}
 
-        {/* ★ お知らせ（現場を選ぶ前だけ出す。文は src/notices.js） */}
-        {!selectedSite && sitesReady && <HomeNotices />}
+        {/* ★ お知らせ（現場を選ぶ前だけ出す。文は src/notices.js。新しい版の帯はいちばん上） */}
+        {!selectedSite && sitesReady && <HomeNotices update={appUpdate} />}
         {/* ★ テーマ曲のバナー（お知らせが0件でも出す。現場を選ぶとバナーは消えるが、曲は止めない） */}
         {!selectedSite && sitesReady && themeSong && <ThemeBanner song={themeSong} />}
       </div>
@@ -10774,7 +10842,7 @@ const ADMIN_MENU = [
   { id: 'sga', label: '販管費・営業利益', Icon: TrendingUp },
   { id: 'analysis', label: '現場分析', Icon: Activity },
 ];
-function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwitchToCompany, onAddCompanyLogin }) {
+function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwitchToCompany, onAddCompanyLogin, appUpdate = null }) {
   const today = React.useMemo(() => new Date(), []);
   const thisMonth = monthOfDate(today);
   const [menu, setMenu] = useState('meeting');
@@ -11484,6 +11552,8 @@ function AdminPage({ currentUser, onLogout, onSessionEnd, hasCompanyLogin, onSwi
       <main style={{ marginLeft: isMobile ? 0 : sideW, minHeight: '100vh' }}>
         {header}
         <div style={{ padding: isMobile ? 16 : '24px 32px', maxWidth: 1600 }}>
+          {/* 新しい版が出ていれば、いちばん上に小さく黄色の帯 */}
+          <AppUpdateBanner update={appUpdate} id="admin-update-banner" small />
           {data.loading && <div style={{ textAlign: 'center', padding: 40, color: DASH.sub }}>読み込み中…</div>}
           {!data.loading && data.error && errorBox(`案件・日報を読み込めませんでした：${data.error}`)}
           {!admin.loading && admin.error && errorBox(`販管費・月の確定の表を読めませんでした：${admin.error}`, <div style={{ fontSize: 12, color: DASH.sub, marginTop: 4 }}>確定の印と「確定する」ボタンは使えません。売上・粗利は今の計算で出しています。</div>)}
@@ -12131,6 +12201,8 @@ export default function LOGIOApp() {
   // ★ テーマ曲（アプリ全体で1つ。画面を切り替えても続きが流れる。ログアウトで止める）
   const themeSong = useThemeSong();
   useEffect(() => { if (!isLoggedIn) themeSong.stop(); }, [isLoggedIn]);
+  // ★ 新しい版が出ていないか（出ていればホームと管理者ページに帯を出す。日報の入力中の画面には出さない）
+  const appUpdate = useAppUpdate();
 
   const defaultProjectInfo = makeDefaultProjectInfo();
 
@@ -12681,7 +12753,8 @@ export default function LOGIOApp() {
   if (currentUser?.type === 'admin') return (
     <AdminPage currentUser={currentUser} onLogout={handleLogout} onSessionEnd={handleAdminSessionEnd}
       hasCompanyLogin={!!savedCompanyLogin()} onSwitchToCompany={() => switchSide('company')}
-      onAddCompanyLogin={() => setLoginForm({ mode: 'company', back: 'admin', backLabel: '管理者ページに戻る' })} />
+      onAddCompanyLogin={() => setLoginForm({ mode: 'company', back: 'admin', backLabel: '管理者ページに戻る' })}
+      appUpdate={appUpdate} />
   );
 
   // ★ マスコット常駐ロジック（ホーム・日報一覧・分析ページのみ表示）
@@ -12799,6 +12872,7 @@ export default function LOGIOApp() {
               currentPage={currentPage}
               onViewPdf={(report)=>{ window.__navigatePdf && window.__navigatePdf(report); }}
               themeSong={themeSong}
+              appUpdate={appUpdate}
             />
           )}
           {currentPage === 'settings' && <ProjectSettingsPage sites={sites} selectedSite={selectedSite} projectInfo={projectInfo} setProjectInfo={setProjectInfo} onSave={handleSaveProject} onAddSite={handleAddSite} onDeleteSite={handleDeleteSite} onRenameSite={handleRenameSite} onNavigate={handleNavigate} onSelectSite={handleSelectSite} onStatusChange={handleStatusChange} unitPricesByVendor={unitPricesByVendor} currentUserId={currentUser?.userId || ''} onPasteSaved={handlePasteSaved} />}

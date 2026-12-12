@@ -9591,13 +9591,12 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
                     <tr>
                       <th rowSpan="2" style={{ width: '28px' }}>日数</th><th rowSpan="2" style={{ width: '52px' }}>日付</th>
                       <th rowSpan="2" style={{ width: '18px' }}>曜</th><th rowSpan="2" style={{ minWidth: '150px' }}>施工内容</th>
-                      <th colSpan="2">作業時間</th><th colSpan="2">自社人工</th><th colSpan="2">外注人工</th>
+                      <th colSpan="3">自社人工</th><th colSpan="3">外注人工</th>
                       <th colSpan="2">車両</th><th rowSpan="2" style={{ width: '50px' }}>重機</th><th colSpan="5">産廃・スクラップ</th>
                     </tr>
                     <tr>
-                      <th style={{ width: '35px' }}>開始</th><th style={{ width: '35px' }}>終了</th>
-                      <th style={{ width: '68px' }}>氏名</th><th style={{ width: '50px' }}>金額</th>
-                      <th style={{ width: '65px' }}>会社・人数</th><th style={{ width: '50px' }}>金額</th>
+                      <th style={{ width: '68px' }}>氏名</th><th style={{ width: '50px' }}>時間</th><th style={{ width: '50px' }}>金額</th>
+                      <th style={{ width: '65px' }}>会社・人数</th><th style={{ width: '50px' }}>時間</th><th style={{ width: '50px' }}>金額</th>
                       <th style={{ width: '33px' }}>車種</th><th style={{ width: '36px' }}>車番</th>
                       <th style={{ width: '55px' }}>発生材</th><th style={{ width: '82px' }}>数量</th>
                       <th style={{ width: '52px' }}>金額</th><th style={{ width: '90px', textAlign:'center' }}>搬出先</th><th style={{ width: '90px', textAlign:'center' }}>マニNo.</th>
@@ -9762,8 +9761,14 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
                   return result;
                 })();
                 const maxSubRows = Math.max(1, effectiveWorkers.length, outsourcing.length, vehicles.length, machinery.length, envWorkerRows.length + wasteAndScrap.length);
-                const allStartTimes = [...workers.map(w => w.start || w.startTime), ...outsourcing.map(o => o.start || o.startTime)].filter(Boolean).sort();
-                const allEndTimes = [...workers.map(w => w.end || w.endTime), ...outsourcing.map(o => o.end || o.endTime)].filter(Boolean).sort().reverse();
+                // ★ 作業時間は行ごとに出す(自社人工・外注人工それぞれの開始〜終了)。片方だけなら、ある方だけ。
+                const fmtRowTime = (x) => {
+                  if (!x) return '';
+                  const st = x.start || x.startTime || '';
+                  const en = x.end || x.endTime || '';
+                  if (st && en) return `${st}〜${en}`;
+                  return st || en;
+                };
                 return (
                   <Fragment key={r.id}>
                     {Array.from({ length: maxSubRows }, (_, subIdx) => (
@@ -9774,8 +9779,6 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
                             <td rowSpan={maxSubRows} className="text-center text-[8px]">{fmtDate(r.date)}</td>
                             <td rowSpan={maxSubRows} className="text-center text-[8px]">{fmtDay(r.date)}</td>
                             <td rowSpan={maxSubRows} className="text-[8px]" style={{ whiteSpace: 'normal', maxWidth: '120px' }}>{r.workDetails?.workContent || ''}</td>
-                            <td rowSpan={maxSubRows} className="text-center text-[8px]">{allStartTimes[0] || '-'}</td>
-                            <td rowSpan={maxSubRows} className="text-center text-[8px]">{allEndTimes[0] || '-'}</td>
                           </>
                         )}
                         {(()=>{
@@ -9825,10 +9828,13 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
                           const isOutsourceRow = wRow?.isOutsource === true || wRow?.isExt === true;
                           return (<>
                             <td className="text-[8px]" style={isEnvRow?{color:'#374151'}:{}}>{displayName}</td>
+                            {/* ★ 作業時間: 金額を出す行(本物の作業員行)だけ。〃行・環境課配車・ワイエム配車・外注車の行は出さない */}
+                            <td className="text-center text-[8px]">{effectiveWorkers[subIdx]&&!isEnvRow&&!isDittoRow&&!isOutsourceRow&&!effectiveWorkers[subIdx].isExt&&!effectiveWorkers[subIdx].isOutsource?fmtRowTime(effectiveWorkers[subIdx]):''}</td>
                             <td className="text-right text-[8px]">{effectiveWorkers[subIdx]&&!isEnvRow&&!isDittoRow&&!isOutsourceRow?`¥${formatCurrency(effectiveWorkers[subIdx].amount)}`:''}</td>
                           </>);
                         })()}
                         <td className="text-[8px]">{outsourcing[subIdx] ? `${outsourcing[subIdx].company} ${getOutsourcingCount(outsourcing[subIdx])}人` : ''}</td>
+                        <td className="text-center text-[8px]">{fmtRowTime(outsourcing[subIdx])}</td>
                         <td className="text-right text-[8px]">{outsourcing[subIdx] ? `¥${formatCurrency(outsourcing[subIdx].amount)}` : ''}</td>
                         {/* 車両：通常車両 or 環境課車両 or ワイエム or 〃 */}
                         {(()=>{
@@ -9934,12 +9940,14 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
                     </tr>
                   ))}
                   <tr style={{ background: '#374151' }}>
-                    <th colSpan="6" className="text-right" style={{ background: '#374151', color: '#fff' }}>
+                    <th colSpan="4" className="text-right" style={{ background: '#374151', color: '#fff' }}>
                       {pages.length > 1 ? `${pageIdx+1}/${pages.length}ページ 小計` : '計'}
                     </th>
                     <td className="text-center text-[8px] font-bold" style={{ color: '#fff', background:'#374151' }}>{pageInHouseWorkers}人</td>
+                    <td style={{ background:'#374151' }}></td>
                     <td className="text-right text-[8px] font-bold" style={{ color: '#93C5FD', background:'#374151' }}>¥{formatCurrency(pageInHouseCost)}</td>
                     <td className="text-center text-[8px] font-bold" style={{ color: '#fff', background:'#374151' }}>{pageOutWorkers}人</td>
+                    <td style={{ background:'#374151' }}></td>
                     <td className="text-right text-[8px] font-bold" style={{ color: '#93C5FD', background:'#374151' }}>¥{formatCurrency(pageOutCost)}</td>
                     <td colSpan="2" className="text-right text-[8px] font-bold" style={{ color: '#93C5FD', background:'#374151' }}>¥{formatCurrency(pageAllVehicleCost + pageHaishiCost)}</td>
                     <td className="text-right text-[8px] font-bold" style={{ color: '#93C5FD', background:'#374151' }}>¥{formatCurrency(pageMachineryCost)}</td>
@@ -9949,10 +9957,12 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
                   </tr>
                   {isLastPage && pages.length > 1 && (
                     <tr style={{ background: '#1a1a2e' }}>
-                      <th colSpan="6" className="text-right" style={{ background: '#1a1a2e', color: '#fff' }}>合　計</th>
+                      <th colSpan="4" className="text-right" style={{ background: '#1a1a2e', color: '#fff' }}>合　計</th>
                       <td className="text-center text-[8px] font-bold" style={{ color: '#fff', background:'#1a1a2e' }}>{totalInHouseWorkers}人</td>
+                      <td style={{ background:'#1a1a2e' }}></td>
                       <td className="text-right text-[8px] font-bold" style={{ color: '#93C5FD', background:'#1a1a2e' }}>¥{formatCurrency(totalInHouseCost)}</td>
                       <td className="text-center text-[8px] font-bold" style={{ color: '#fff', background:'#1a1a2e' }}>{totalOutsourcingWorkers}人</td>
+                      <td style={{ background:'#1a1a2e' }}></td>
                       <td className="text-right text-[8px] font-bold" style={{ color: '#93C5FD', background:'#1a1a2e' }}>¥{formatCurrency(totalOutsourcingCost)}</td>
                       <td colSpan="2" className="text-right text-[8px] font-bold" style={{ color: '#93C5FD', background:'#1a1a2e' }}>¥{formatCurrency(totalAllVehicleCost + totalHaishiCost)}</td>
                       <td className="text-right text-[8px] font-bold" style={{ color: '#93C5FD', background:'#1a1a2e' }}>¥{formatCurrency(totalMachineryCost)}</td>

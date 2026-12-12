@@ -4883,13 +4883,13 @@ function ProjectSettingsPage({ sites, selectedSite, projectInfo, setProjectInfo,
                                 <CostKubunPicker id={`${key}-kubun`} name={name} value={projectInfo[`_${key}Kubun`]||''} onChange={k=>setProjectInfo({...projectInfo,[`_${key}Kubun`]:k})} />
                                 {/* 計上月（この原価をどの月の請求に入れるか）。初めは入力した日の月 */}
                                 <div style={{marginBottom:8}}>
-                                  <label htmlFor={`${key}-month`} style={{display:'block',fontSize:9,fontWeight:700,color:'rgba(255,255,255,0.45)',letterSpacing:'.07em',marginBottom:4}}>計上月 <span style={{fontWeight:400,color:'rgba(255,255,255,0.3)'}}>(出来高の現場で使う)</span></label>
+                                  <label htmlFor={`${key}-month`} style={{display:'block',fontSize:9,fontWeight:700,color:'rgba(255,255,255,0.45)',letterSpacing:'.07em',marginBottom:4}}>計上月 <span style={{fontWeight:400,color:'rgba(255,255,255,0.3)'}}>(月をまたいで出来高で請求する現場で使う)</span></label>
                                   <select id={`${key}-month`} value={projectInfo[`_${key}Month`] ?? monthOfDate()} onChange={e=>setProjectInfo({...projectInfo,[`_${key}Month`]:e.target.value})}
                                     style={{width:'100%',padding:'10px',background:'rgba(255,255,255,0.08)',border:'none',color:'#fff',borderRadius:8,fontSize:14,outline:'none',boxSizing:'border-box',fontFamily:'inherit',maxWidth:'100%',WebkitAppearance:'none'}}>
-                                    <option value="" style={{background:'#fff',color:'#111'}}>計上月なし（残金に入れる）</option>
+                                    <option value="" style={{background:'#fff',color:'#111'}}>計上月なし（最後の残金に入れる）</option>
                                     {buildInvoiceMonthOptions(projectInfo[`_${key}Month`] ?? monthOfDate()).map(v=><option key={v} value={v} style={{background:'#fff',color:'#111'}}>{formatInvoiceMonth(v)}</option>)}
                                   </select>
-                                  <div style={{fontSize:10,color:'rgba(255,255,255,0.45)',lineHeight:1.5,marginTop:4}}>出来高の現場で、この原価を入れる請求の回を選びます（この月以後で最初の請求）。計上月なしは残金に入ります。一括の現場は全部その請求月に入るので、選ばなくて大丈夫です。</div>
+                                  <div style={{fontSize:10,color:'rgba(255,255,255,0.45)',lineHeight:1.5,marginTop:4}}>月をまたいで出来高で請求する現場で使います。選んだ月以後で最初の請求にこの原価が入ります。計上月なしは最後の残金に入ります。一括で請求する現場は選ばなくて大丈夫です。</div>
                                 </div>
                                 <button disabled={!name} onClick={()=>addFn(name,days,amt,projectInfo[`_${key}Kubun`]||guessCostKubun(name),projectInfo[`_${key}Month`] ?? monthOfDate())}
                                   style={{width:'100%',padding:'11px',borderRadius:9,border:'none',background:!name?'rgba(255,255,255,0.04)':grad,color:!name?'#374151':'white',fontSize:13,fontWeight:700,cursor:!name?'not-allowed':'pointer',fontFamily:'inherit',opacity:!name?0.4:1}}>

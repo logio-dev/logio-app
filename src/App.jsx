@@ -3406,7 +3406,16 @@ function pasteExpenseRow(p, where, ctx, errors) {
   return name && isNum(p.amount) ? makeExpenseRow({ name, amt: String(p.amount) }, COST_KUBUN.includes(p.kubun) ? p.kubun : '', null) : null;
 }
 
-const WASTE_KEYS = ['haisha', 'mode', 'disposalSite', 'material', 'quantity', 'unit', 'amount', 'manifestNumber', 'volumeM3', 'workerName', 'workerVType', 'workerVNumber', 'outsourceVehicle', 'driver', 'vType', 'vNumber', 'shift', 'haishiAmount', 'allowNewName'];
+// 貼り付けの産廃の行が、元の行（書き出しの形）と同じ値のままか。書き方の違いは見ない（無いキー・空・0・false は同じ。mode と unit は省けば元のまま）。
+// update で変えていない古い行（処分先空欄・数量0）を止めないために使う。値を1つでも変えた行は false（今までどおり止める）
+const looseWasteValue = (v) => (v == null || v === '' || v === false || v === 0 ? '' : typeof v === 'string' ? v.trim() : v);
+function sameWasteRowValues(p, base) {
+  const e = exportWasteRow(base);
+  const q = { ...p, mode: p.mode ?? '産廃処分', unit: p.unit != null && p.unit !== '' ? p.unit : e.unit };
+  const keys = new Set([...Object.keys(q), ...Object.keys(e)].filter(k => !k.startsWith('_') && k !== 'allowNewName'));
+  return [...keys].every(k => JSON.stringify(looseWasteValue(q[k])) === JSON.stringify(looseWasteValue(e[k])));
+}
+const WASTE_KEYS = ['haisha', 'mode', 'disposalSite','material', 'quantity', 'unit', 'amount', 'manifestNumber', 'volumeM3', 'workerName', 'workerVType', 'workerVNumber', 'outsourceVehicle', 'driver', 'vType', 'vNumber', 'shift', 'haishiAmount', 'allowNewName'];
 // 貼り付けの産廃の行 → 画面の入力欄（フォーム）。画面で 処分先 → 種類 → 数量 → 処分費 の順に入れたときと同じ関数を通す。
 // base: update で書き換える元の行（新しい行は null）。元の行は画面で行をタップしたときと同じに入力欄へ戻してから変える
 function pasteWasteForm(p, base, where, ctx, priceMaps, errors, newNames) {
@@ -3433,16 +3442,23 @@ function pasteWasteForm(p, base, where, ctx, priceMaps, errors, newNames) {
   if (mode !== 'tool') {
     const disposal = String(p.disposalSite ?? '').trim();
     const material = String(p.material ?? '').trim();
-    if (!disposal) errors.push(`${where}：${mode === 'revenue' ? '買取業者' : '処分先'}（disposalSite）を書いてください`);
+    // 処分先が空でもよい：単位が「台」の産廃処分（家電を会社に持ち帰るとき）と、update で元の行と同じ値のまま（元の行も処分先が空）の行
+    const unitNow = String(has('unit') ? p.unit : form.unit).trim();
+    const rowUnchanged = sameAsBase && sameWasteRowValues(p, base);
+    const keepBlankDisposal = !disposal && rowUnchanged && !String(base.disposalSite ?? '').trim();
+    if (!disposal && !(mode === 'cost' && (unitNow === '台' || keepBlankDisposal))) errors.push(`${where}：${mode === 'revenue' ? '買取業者' : '処分先'}（disposalSite）を書いてください`);
+    if (keepBlankDisposal && mode === 'cost') form = { ...form, keepBlankDisposal: true };
     if (!material) errors.push(`${where}：種類（material）を書いてください`);
-    if (!isNum(p.quantity) || !(p.quantity > 0)) errors.push(`${where}の数量${showVal(p.quantity)}：0 より大きい数で書いてください`);
+    // 数量 0 は、update で元の行と同じ値のまま（元の行も 0）の行だけ通す（古い日報のほかの行を直せるように）
+    const keepZeroQty = isNum(p.quantity) && p.quantity === 0 && rowUnchanged && (Number(base.quantity) || 0) === 0;
+    if (!isNum(p.quantity) || (!(p.quantity > 0) && !keepZeroQty)) errors.push(`${where}の数量${showVal(p.quantity)}：0 より大きい数で書いてください`);
     if (errors.length > before) return null;
     // 処分先
     if (mode === 'revenue') {
       checkPasteName(ctx, 'buyer', disposal, allowNew, where, '買取業者', errors, newNames);
       form = { ...form, disposal };
     } else {
-      if (!priceVendorForDisposal(disposal)) checkPasteName(ctx, 'disposal', disposal, allowNew, where, '処分先', errors, newNames);
+      if (disposal && !priceVendorForDisposal(disposal)) checkPasteName(ctx, 'disposal', disposal, allowNew, where, '処分先', errors, newNames); // 空の処分先は名前を確かめない
       if (disposal !== form.disposal) form = changeWasteDisposal(form, disposal, priceMaps);
     }
     // 種類（単価表のある処分先では、表にない品名は「その他（直接入力）」）
@@ -5165,7 +5181,15 @@ const PRICE_MASTER_VENDORS = [
   { vendor: MIDAC_VENDOR, matches: (name) => name.includes('ミダック') },
 ];
 const WASTE_TYPE_OTHER = '__other__'; // 種類プルダウンの「その他（直接入力）」
-const WASTE_UNIT_OPTIONS = ['㎥', 'kg', 't'];
+const WASTE_UNIT_OPTIONS = ['㎥', 'kg', 't', '台', '本'];
+// 数で数える単位（家電は「台」、蛍光管などは「本」）。㎥換算の欄は出さず、日報PDFの㎥合計・処分費㎥単価にも入れない
+const COUNT_UNITS = ['台', '本'];
+const isCountUnit = (u) => COUNT_UNITS.includes(String(u || '').trim());
+// 処分先が空でも行を足せるか：単位が「台」の産廃処分だけ（家電を会社に持ち帰るとき）。「本」は処分先が要る
+//   keepBlankDisposal は貼り付けの update で、元の行も処分先が空のまま変えていないときの印（画面では使わない）
+const wasteDisposalOk = (form, mode) => !!form?.disposal || (mode === 'cost' && String(form?.unit || '').trim() === '台') || form?.keepBlankDisposal === true;
+// 保存する行の㎥換算（台・本の行は持たない。kg・t から台・本に変えた行も空にする）
+const wasteVolumeToSave = (form, isRevenue) => (!isRevenue && isCountUnit(form.unit)) ? null : (form.volumeM3 ? parseFloat(form.volumeM3) : null);
 const isYmDisposal = (disposal) => String(disposal || '').trim() === YM_VENDOR;
 
 // 処分先の名前から、単価表を使う業者を決める（当たらなければ null＝手入力）
@@ -5512,7 +5536,7 @@ const wasteRowToForm = (w, priceMaps) => {
 function applySelfWasteForm({ wasteItems, scrapItems, form, mode, editingIdx, editingScrapIdx, dept }) {
   // ★ 道具車/空車対応: 車種が入っていれば、種類・処分先・数量なしでも追加OK
   const isToolMode = mode === 'tool';
-  const hasWaste = form.type && form.disposal && form.qty;
+  const hasWaste = form.type && wasteDisposalOk(form, mode) && form.qty; // 単位が「台」なら処分先が空でもよい
   const hasVehicle = form.workerVType;
   if (!isToolMode && !hasWaste && !hasVehicle) return null;
   if (isToolMode && !form.workerVType) return null;
@@ -5549,7 +5573,7 @@ function applySelfWasteForm({ wasteItems, scrapItems, form, mode, editingIdx, ed
     workerVType:form.workerVType||'',
     workerVNumber:form.workerVNumber||'',
     vehicleAmount:workerVehicleAmount,
-    volumeM3: form.volumeM3 ? parseFloat(form.volumeM3) : null,
+    volumeM3: wasteVolumeToSave(form, isRevenue),
     isSwap: isOutsourceVehicle ? false : computedIsSwap, // ★ 外注は乗り換え判定対象外
   };
   if (editingIdx !== null) {
@@ -5561,7 +5585,7 @@ function applySelfWasteForm({ wasteItems, scrapItems, form, mode, editingIdx, ed
 
 // 環境課配車 (運転者+車両+シフト + 産廃情報)
 function applyEnvWasteForm({ wasteItems, form, mode, editingIdx }) {
-  if (!form.type||!form.disposal||!form.qty) return null;
+  if (!form.type || !wasteDisposalOk(form, mode) || !form.qty) return null; // 単位が「台」なら処分先が空でもよい
   if (!form.driver) return null;
   // ★ シフト未選択時、同配車の既存シフトを自動継承
   let effectiveShift = form.haishiShift;
@@ -5601,7 +5625,7 @@ function applyEnvWasteForm({ wasteItems, form, mode, editingIdx }) {
     vType:form.vType||'', vNumber:form.vNumber||'',
     haishiShift:effectiveShift, haishiAmount,
     workerName:'', workerVType:'', workerVNumber:'', vehicleAmount:0,
-    volumeM3: form.volumeM3 ? parseFloat(form.volumeM3) : null,
+    volumeM3: wasteVolumeToSave(form, isRevenue),
   };
   if (editingIdx !== null) {
     const items = [...wasteItems]; items[editingIdx] = newItem;
@@ -5612,7 +5636,7 @@ function applyEnvWasteForm({ wasteItems, form, mode, editingIdx }) {
 
 // ワイエム配車 (シフト or 例外金額 + 車両任意 + 産廃情報)
 function applyExtWasteForm({ wasteItems, form, mode, editingIdx }) {
-  if (!form.type||!form.disposal||!form.qty) return null;
+  if (!form.type || !wasteDisposalOk(form, mode) || !form.qty) return null; // 単位が「台」なら処分先が空でもよい
   const isRevenue = mode === 'revenue';
   const hasManifest = !isRevenue && !!String(form.manifest||'').trim();
   // 例外金額の行は、同じマニフェストNo.でも金額をそのまま使う
@@ -5658,7 +5682,7 @@ function applyExtWasteForm({ wasteItems, form, mode, editingIdx }) {
     vType:form.vType||'', vNumber:form.vNumber||'',
     haishiShift:effectiveShiftExt||'', haishiAmount,
     workerName:'', workerVType:'', workerVNumber:'', vehicleAmount:0,
-    volumeM3: form.volumeM3 ? parseFloat(form.volumeM3) : null,
+    volumeM3: wasteVolumeToSave(form, isRevenue),
   };
   if (editingIdx !== null) {
     const items = [...wasteItems]; items[editingIdx] = newItem;
@@ -6181,6 +6205,8 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     setWasteForm(blankWasteForm(wasteTab, wasteModeByTab[wasteTab] || 'cost'));
     setScrapForm({type:'金属くず',buyer:'',qty:'',unit:'kg',price:'',manifest:'',volumeM3:'',workerName:'',workerVType:'',workerVNumber:''});
   };
+  // ★ 種類・処分先・数量が入っているか（単位が「台」の産廃処分は処分先が空でもよい）
+  const wasteFormFilled = (form) => !!(form.type && wasteDisposalOk(form, wasteModeByTab[wasteTab] || 'cost') && form.qty);
   // ★ ㎥換算の入れ忘れで止まっているか（止めたときから入力の中身が変わっていなければ止まったまま）
   const m3WarnKeyOf = () => JSON.stringify([wasteTab, wasteModeByTab[wasteTab] || 'cost', editingWasteIdx, wasteForm.type, wasteForm.disposal, wasteForm.qty, wasteForm.unit, wasteForm.volumeM3]);
   const m3Warned = m3WarnKey !== null && m3WarnKey === m3WarnKeyOf() && wasteFormMissingM3(wasteForm, wasteModeByTab[wasteTab] || 'cost');
@@ -7022,12 +7048,12 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
 
               {editingWasteIdx !== null ? (
                 <div style={{display:'flex',gap:6}}>
-                  <button onClick={handleAddByTab} disabled={!((wasteForm.type&&wasteForm.disposal&&wasteForm.qty) || wasteForm.workerVType)}
+                  <button onClick={handleAddByTab} disabled={!(wasteFormFilled(wasteForm) || wasteForm.workerVType)}
                     id="waste-overwrite" style={{flex:2,padding:'11px',background:accentDark,border:'none',borderRadius:9,color:'#fff',fontSize:13,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>{m3Warned ? '✓ ㎥なしで上書き' : '✓ この内容で上書き'}</button>
                   <button onClick={cancelEdit} style={{flex:1,padding:'11px',background:'rgba(255,255,255,0.08)',border:'1px solid rgba(255,255,255,0.12)',borderRadius:9,color:'#aaa',fontSize:13,fontWeight:600,cursor:'pointer',fontFamily:'inherit'}}>キャンセル</button>
                 </div>
               ) : (
-                <AddBtn id="waste-add" label={m3Warned ? '㎥なしで追加する' : undefined} onClick={handleAddByTab} disabled={!((wasteForm.type&&wasteForm.disposal&&wasteForm.qty) || (wasteForm.workerVType && !isCarriedOnlyWasteForm(wasteForm)))} pulse={!!((wasteForm.type&&wasteForm.disposal&&wasteForm.qty) || (wasteForm.workerVType && !isCarriedOnlyWasteForm(wasteForm)))} />
+                <AddBtn id="waste-add" label={m3Warned ? '㎥なしで追加する' : undefined} onClick={handleAddByTab} disabled={!(wasteFormFilled(wasteForm) || (wasteForm.workerVType && !isCarriedOnlyWasteForm(wasteForm)))} pulse={!!(wasteFormFilled(wasteForm) || (wasteForm.workerVType && !isCarriedOnlyWasteForm(wasteForm)))} />
               )}
             </div>
             );
@@ -7153,7 +7179,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
                   (it.vNumber||'') === (wasteForm.vNumber||'') &&
                   wasteForm.driver && wasteForm.vType
                 );
-                const isFormValid = wasteForm.type && wasteForm.disposal && wasteForm.qty && wasteForm.driver && (wasteForm.haishiShift || hasExistingShift);
+                const isFormValid = wasteFormFilled(wasteForm) && wasteForm.driver && (wasteForm.haishiShift || hasExistingShift);
                 return editingWasteIdx !== null ? (
                   <div style={{display:'flex',gap:6}}>
                     <button onClick={handleAddByTab} disabled={!isFormValid}
@@ -7295,7 +7321,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
                   !it.haishiOverride &&
                   wasteForm.vType
                 );
-                const isFormValid = wasteForm.type && wasteForm.disposal && wasteForm.qty && (wasteForm.haishiOverride || wasteForm.haishiShift || hasExistingShiftExt || !!extManifestCountedBy);
+                const isFormValid = wasteFormFilled(wasteForm) && (wasteForm.haishiOverride || wasteForm.haishiShift || hasExistingShiftExt || !!extManifestCountedBy);
                 return editingWasteIdx !== null ? (
                   <div style={{display:'flex',gap:6}}>
                     <button onClick={handleAddByTab} disabled={!isFormValid}
@@ -8032,6 +8058,7 @@ function answerWasteRowsOf(report) {
 // 1行の数量の見せ方（産廃の㎥は数だけ。それ以外は「580kg・3.5㎥」「180kg・㎥なし」）
 const answerQtyText = (e) => {
   if (isM3Unit(e.unit)) return e.scrap ? `${ansNum(e.qty)}㎥` : ansNum(e.qty);
+  if (isCountUnit(e.unit)) return `${ansNum(e.qty, 2)}${String(e.unit).trim()}`; // 台・本は㎥で数えない（「39台」「170本」）
   const base = `${ansNum(e.qty, 2)}${e.unit || ''}`;
   return e.m3 != null ? `${base}・${ansNum(e.m3)}㎥` : `${base}・㎥なし`;
 };
@@ -8110,7 +8137,7 @@ function buildAnswerWaste(memo, reports) {
       dest: destText, p: r.p, a, grade, diff: r.p == null && !r.extra ? '' : ansSigned(a - (r.p || 0)),
       pCost: r.pCost, pCostText: r.pCost != null ? `${ansYen(r.pCost)}` : (isSaleDest(r.dest) ? '売却' : '−'),
       cost, aCostText: cost === 0 && hasScrap ? '売却' : `${ansYen(cost)}`,
-      src, noM3: ent.filter(e => e.m3 == null).map(e => `${e.name || '（名前なし）'}${ansNum(e.qty, 2)}${e.unit || ''}`),
+      src, noM3: ent.filter(e => e.m3 == null && !isCountUnit(e.unit)).map(e => `${e.name || '（名前なし）'}${ansNum(e.qty, 2)}${e.unit || ''}`),
     };
   });
   const pList = memoRows.filter(r => r.p != null);
@@ -9512,7 +9539,9 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
                        + allReports.reduce((s,r)=>(r.scrapItems||[]).reduce((a,sc)=>a+(sc.volumeM3?parseFloat(sc.volumeM3)||0:0),s),0);
           const laborC = allReports.reduce((s,r)=>s+(r.workDetails?.inHouseWorkers||[]).reduce((a,w)=>a+(w.amount||0),0)+(r.workDetails?.outsourcingLabor||[]).reduce((a,o)=>a+(o.amount||0),0),0);
           // ★ 処分費㎥単価 = 処分費（処分の行の金額がプラスのものだけ。金属売上は足さない）÷ 総㎥
-          const unitWaste   = wQty   > 0 ? Math.round(totalWasteDisposal/wQty) : 0;
+          //   単位が台・本の行（家電・蛍光管など、㎥で数えない行）の金額は割られる数に入れない。処分費の合計（totalWasteDisposal）は変えない
+          const wasteDisposalForM3 = allReports.reduce((sum, r) => sum + (r.wasteItems || []).reduce((s, w) => s + ((w.amount || 0) > 0 && !isCountUnit(w.unit) ? w.amount : 0), 0), 0);
+          const unitWaste   = wQty   > 0 ? Math.round(wasteDisposalForM3/wQty) : 0;
           const unitLaborM2 = areaM2 > 0 ? Math.round(laborC/areaM2)    : 0;
           // ★ 解体原価㎡単価 = 全部の日報の原価小計（表の右下と同じ数え方）÷ 面積
           const unitCostM2  = areaM2 > 0 ? Math.round(allCostSubtotal/areaM2) : 0;

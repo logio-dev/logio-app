@@ -5219,6 +5219,18 @@ const blankWasteForm = (tab, mode = 'cost') => ({
   carried: false,    // 前の行から処分先・マニNo.・担当者/車両を引き継いだだけの状態
 });
 
+// ★ ㎥換算（volumeM3）。日報PDFの㎥合計と原価分析の「処分費㎥単価」に使う
+//   kg・t で入れた産廃と金属売上（kg 固定）に入れる。単位が ㎥ の行は数量そのものが㎥なので要らない
+const isWeightUnit = (u) => ['KG', 'T'].includes(wasteNameKey(u));
+// 入力欄に㎥換算の欄を出すか（mode: 'cost'＝産廃処分・'revenue'＝金属売上・'tool'＝道具車）
+const wasteFormShowsM3 = (form, mode) => mode === 'revenue' || (mode === 'cost' && isWeightUnit(form?.unit));
+// 「追加する」で㎥換算の入れ忘れを知らせるか（種類・処分先・数量が入っていて、㎥換算が空か 0 以下）。必須ではない
+const wasteFormMissingM3 = (form, mode) => wasteFormShowsM3(form, mode) && !!(form.type && form.disposal && form.qty) && !(parseFloat(form.volumeM3) > 0);
+// 入力した行の一覧：kg・t の行（金属売上も）は「2170kg・6㎥」「2170kg・㎥なし」と並べる
+const wasteRowWantsM3 = (w) => !!w && wasteModeOf(w) !== 'tool' && parseFloat(w.quantity) > 0 && isWeightUnit(w.unit);
+const wasteRowMissingM3 = (w) => wasteRowWantsM3(w) && !(parseFloat(w.volumeM3) > 0);
+const wasteListQtyText = (w) => `${w.quantity}${w.unit}${wasteRowWantsM3(w) ? (wasteRowMissingM3(w) ? '・㎥なし' : `・${w.volumeM3}㎥`) : ''}`;
+
 // 処分費 = 数量 × 単価（円未満は四捨五入）
 const calcMasterAmount = (qty, unitPrice) => {
   const q = parseFloat(qty);
@@ -5529,6 +5541,7 @@ function applySelfWasteForm({ wasteItems, scrapItems, form, mode, editingIdx, ed
     disposalSite: isToolMode ? '' : form.disposal,
     quantity: isToolMode ? 0 : qty,
     ...wastePriceFields(form),
+    ...(isRevenue ? { unit: 'kg' } : {}), // 金属売上はいつも kg（画面は kg 固定。入力欄の unit には頼らない）
     amount: isToolMode ? 0 : (isRevenue ? -Math.abs(price) : price),
     manifestNumber: isToolMode ? '' : (isRevenue ? '-' : (form.manifest||'')),
     haisha:'', haishiAmount:0,
@@ -5580,6 +5593,7 @@ function applyEnvWasteForm({ wasteItems, form, mode, editingIdx }) {
     isScrap: isRevenue,
     material:form.type, disposalSite:form.disposal,
     quantity:qty, ...wastePriceFields(form),
+    ...(isRevenue ? { unit: 'kg' } : {}), // 金属売上はいつも kg
     amount: isRevenue ? -Math.abs(price) : price,
     manifestNumber: isRevenue ? '-' : (form.manifest||''),
     haisha:'env',
@@ -5636,6 +5650,7 @@ function applyExtWasteForm({ wasteItems, form, mode, editingIdx }) {
     isScrap: isRevenue,
     material:form.type, disposalSite:form.disposal,
     quantity:qty, ...wastePriceFields(form),
+    ...(isRevenue ? { unit: 'kg' } : {}), // 金属売上はいつも kg
     amount: isRevenue ? -Math.abs(price) : price,
     manifestNumber: isRevenue ? '-' : (form.manifest||''),
     haisha:'ext',
@@ -5780,6 +5795,10 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
   const [wasteTab, setWasteTab] = useState('self');
   // ★ タブごとの mode (処分=cost / 売上=revenue) を独立管理
   const [wasteModeByTab, setWasteModeByTab] = useState({ self:'cost', env:'cost', ext:'cost' });
+  // ★ ㎥換算の入れ忘れで「追加する」を1回止めたときの入力の中身（タブ・モード・編集中の行・種類・処分先・数量・単位・㎥換算）。
+  //   どれかが変わると止まった状態は解ける（もう一度押せば㎥なしで足す）
+  const [m3WarnKey, setM3WarnKey] = useState(null);
+  const m3FieldRef = useRef(null);
 
   useEffect(() => { window.scrollTo({ top: 0, behavior: 'instant' }); }, [currentStep]);
 
@@ -6121,19 +6140,19 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     setWasteForm(prev => resetWasteFormAfterAdd(prev, wasOverwrite));
   };
   // 自社運搬 (担当者+車両、配車費なし) - 処分/道具車/売上モード対応
-  const addSelfWaste = () => commitWasteRows(applySelfWasteForm({
-    wasteItems, scrapItems, form: wasteForm, mode: wasteModeByTab[wasteTab] || 'cost',
+  const addSelfWaste = (form) => commitWasteRows(applySelfWasteForm({
+    wasteItems, scrapItems, form, mode: wasteModeByTab[wasteTab] || 'cost',
     editingIdx: editingWasteIdx, editingScrapIdx, dept: wasteSelfDept,
   }));
   // 環境課配車 (運転者+車両+シフト + 産廃情報)
-  const addEnvWaste = () => commitWasteRows(applyEnvWasteForm({
-    wasteItems, form: wasteForm, mode: wasteModeByTab[wasteTab] || 'cost', editingIdx: editingWasteIdx,
+  const addEnvWaste = (form) => commitWasteRows(applyEnvWasteForm({
+    wasteItems, form, mode: wasteModeByTab[wasteTab] || 'cost', editingIdx: editingWasteIdx,
   }));
   // ★ ワイエム配車: 同じマニフェストNo.の配車費をすでに計上している行（この行より前）
   const findExtManifestCountedBy = (form) => findExtManifestCountedByIn(wasteItems, form, editingWasteIdx);
   // ワイエム配車 (シフト or 例外金額 + 車両任意 + 産廃情報)
-  const addExtWaste = () => commitWasteRows(applyExtWasteForm({
-    wasteItems, form: wasteForm, mode: wasteModeByTab[wasteTab] || 'cost', editingIdx: editingWasteIdx,
+  const addExtWaste = (form) => commitWasteRows(applyExtWasteForm({
+    wasteItems, form, mode: wasteModeByTab[wasteTab] || 'cost', editingIdx: editingWasteIdx,
   }));
 
   const detectKind = detectWasteKind;
@@ -6145,6 +6164,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     const kind = detectKind(w);
     const scrap = isScrap(w);
     setEditingWasteIdx(idx);
+    setM3WarnKey(null); // ㎥換算の入れ忘れで止まっていたら解く
     setWasteTab(kind); // 配車種別タブを開く (scrap でもタブは self/env/ext のいずれか)
     // ★ 該当タブの mode を scrap に応じて設定
     setWasteModeByTab(prev => ({...prev, [kind]: scrap ? 'revenue' : 'cost'}));
@@ -6157,14 +6177,31 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
   // ★ 編集キャンセル
   const cancelEdit = () => {
     setEditingWasteIdx(null);
+    setM3WarnKey(null);
     setWasteForm(blankWasteForm(wasteTab, wasteModeByTab[wasteTab] || 'cost'));
     setScrapForm({type:'金属くず',buyer:'',qty:'',unit:'kg',price:'',manifest:'',volumeM3:'',workerName:'',workerVType:'',workerVNumber:''});
   };
-  // ★ タブに応じた add 関数 (scrap は mode='revenue' で各タブから入力)
+  // ★ ㎥換算の入れ忘れで止まっているか（止めたときから入力の中身が変わっていなければ止まったまま）
+  const m3WarnKeyOf = () => JSON.stringify([wasteTab, wasteModeByTab[wasteTab] || 'cost', editingWasteIdx, wasteForm.type, wasteForm.disposal, wasteForm.qty, wasteForm.unit, wasteForm.volumeM3]);
+  const m3Warned = m3WarnKey !== null && m3WarnKey === m3WarnKeyOf() && wasteFormMissingM3(wasteForm, wasteModeByTab[wasteTab] || 'cost');
+  // 中身が変わって解けたら、解けたままにする（同じ中身に戻しても止まった状態には戻さない。もう一度押せば、また1回止まる）
+  useEffect(() => { if (m3WarnKey !== null && m3WarnKey !== m3WarnKeyOf()) setM3WarnKey(null); });
+  // ★ タブに応じた add 関数 (scrap は mode='revenue' で各タブから入力)。「＋ 追加する」と「✓ この内容で上書き」
   const handleAddByTab = () => {
-    if (wasteTab === 'self') addSelfWaste();
-    else if (wasteTab === 'env') addEnvWaste();
-    else if (wasteTab === 'ext') addExtWaste();
+    const mode = wasteModeByTab[wasteTab] || 'cost';
+    // kg・t の産廃処分と金属売上で㎥換算が空なら、1回目は行を足さずに止めて欄の下で知らせる（アラートは出さない）。
+    // もう一度押せば㎥なしで足す（蛍光灯・乾電池など、入れなくてよいものがあるため必須にはしない）
+    if (wasteFormMissingM3(wasteForm, mode) && !m3Warned) {
+      setM3WarnKey(m3WarnKeyOf());
+      m3FieldRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
+    setM3WarnKey(null);
+    // ㎥換算の欄が出ていない行（単位が ㎥ など）には㎥換算を残さない（kg で入れたあと ㎥ に戻したとき）
+    const form = wasteFormShowsM3(wasteForm, mode) ? wasteForm : { ...wasteForm, volumeM3: '' };
+    if (wasteTab === 'self') addSelfWaste(form);
+    else if (wasteTab === 'env') addEnvWaste(form);
+    else if (wasteTab === 'ext') addExtWaste(form);
   };
 
   const shiftLabel = s => s==='nighttime'?'夜間':s==='nightLoading'?'夜間環境課':s==='halfDay'?'半日':'日勤';
@@ -6294,7 +6331,23 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
           )}
         </div>
       )}
+      {renderWasteM3Field(isRev)}
     </>);
+  };
+
+  // ★ ㎥換算（金属売上と、kg・t の産廃処分。数量・単位・処分費のすぐ下。3タブ共通）
+  const renderWasteM3Field = (isRev) => {
+    if (!wasteFormShowsM3(wasteForm, isRev ? 'revenue' : (wasteModeByTab[wasteTab] || 'cost'))) return null;
+    return (
+      <div id="waste-m3-field" ref={m3FieldRef} style={{marginBottom:10}}>
+        <label style={{...inpLbl,color:'#22D3EE',fontWeight:700}}>㎥換算 <span style={{color:'rgba(255,255,255,0.4)',fontWeight:400,fontSize:'9px'}}>(だいたいでOK)</span></label>
+        <input id="waste-m3-input" type="number" step="0.1" value={wasteForm.volumeM3||''} onChange={e=>{ const v = e.target.value; setWasteForm(prev => ({ ...prev, volumeM3: v })); }} placeholder="例）2.5" style={{...inpTxt,border:m3Warned?'2px solid #FBBF24':'1px solid #06B6D4',color:'#22D3EE',fontWeight:500}} />
+        <div style={{fontSize:9,color:'rgba(255,255,255,0.4)',marginTop:4,lineHeight:1.4}}>原価分析（㎥あたりの処分費）に使います。なるべく入れてください。</div>
+        {m3Warned && (
+          <div id="waste-m3-warning" style={{fontSize:11,color:'#FDE68A',fontWeight:700,marginTop:6,lineHeight:1.5}}>㎥換算が空です。原価分析に使うので、だいたいで入れてください（蛍光灯・乾電池などはそのままもう一度押してOK）</div>
+        )}
+      </div>
+    );
   };
 
   // ★ マニフェスト No.（産廃処分のみ。3タブ共通）
@@ -6371,10 +6424,10 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
     </div>
   );
 
-  const AddBtn = ({ onClick, disabled, label, pulse }) => (
+  const AddBtn = ({ id, onClick, disabled, label, pulse }) => (
     <>
       <style>{`@keyframes add-pulse{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,0.7);transform:scale(1)}50%{box-shadow:0 0 0 12px rgba(16,185,129,0);transform:scale(1.02)}}`}</style>
-      <button onClick={onClick} disabled={disabled} style={{ width:'100%', padding:'13px', background: disabled?'rgba(255,255,255,0.05)': pulse ? 'linear-gradient(135deg,#10B981,#059669)' : '#991B1B', border:`1px solid ${disabled?'rgba(255,255,255,0.08)': pulse ? 'rgba(16,185,129,0.5)' : 'rgba(248,113,113,0.3)'}`, borderRadius:'10px', color: disabled?'rgba(255,255,255,0.2)':'#fff', fontSize:'13px', fontWeight:'700', cursor: disabled?'not-allowed':'pointer', marginTop:'8px', animation: pulse ? 'add-pulse 1.5s ease-out infinite' : 'none' }}>{label || '＋ 追加する'}</button>
+      <button id={id} onClick={onClick} disabled={disabled} style={{ width:'100%', padding:'13px', background: disabled?'rgba(255,255,255,0.05)': pulse ? 'linear-gradient(135deg,#10B981,#059669)' : '#991B1B', border:`1px solid ${disabled?'rgba(255,255,255,0.08)': pulse ? 'rgba(16,185,129,0.5)' : 'rgba(248,113,113,0.3)'}`, borderRadius:'10px', color: disabled?'rgba(255,255,255,0.2)':'#fff', fontSize:'13px', fontWeight:'700', cursor: disabled?'not-allowed':'pointer', marginTop:'8px', animation: pulse ? 'add-pulse 1.5s ease-out infinite' : 'none' }}>{label || '＋ 追加する'}</button>
     </>
   );
 
@@ -6737,9 +6790,10 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
               ? `${k==='env'?'環境課':k==='ext'?'ワイエム':'自社'}/売上`
               : (k==='env'?'環境課':k==='ext'?'ワイエム':'自社');
             return (
-              <div key={i} onClick={()=>loadWasteForEdit(i)} style={{borderRadius:11,marginBottom:6,overflow:'hidden',cursor:'pointer',
+              <div key={i} id={`waste-row-${i}`} onClick={()=>loadWasteForEdit(i)} style={{borderRadius:11,marginBottom:6,overflow:'hidden',cursor:'pointer',
                 background: editingWasteIdx===i ? 'rgba(245,158,11,0.08)' : '#FFFBEB',
-                border: editingWasteIdx===i ? '2px solid rgba(245,158,11,0.6)' : '1px solid #FDE68A'
+                // kg・t の行で㎥換算が空なら黄色の太枠（行をタップして㎥換算を入れれば消える）
+                border: editingWasteIdx===i ? '2px solid rgba(245,158,11,0.6)' : (wasteRowMissingM3(w) ? '2px solid #FBBF24' : '1px solid #FDE68A')
               }}>
                 <div style={{display:'flex',alignItems:'center',gap:10,padding:'10px 12px'}}>
                   <div style={{width:36,height:36,borderRadius:9,background:tagBg,color:tagColor,display:'flex',alignItems:'center',justifyContent:'center',fontSize:9,fontWeight:900,flexShrink:0}}>{(w.material||'').slice(0,2)}</div>
@@ -6751,7 +6805,7 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
                         : <span style={{fontSize:9,fontWeight:700,color:'#7C3AED',background:'rgba(124,58,237,0.15)',border:'1px solid rgba(124,58,237,0.4)',padding:'1px 6px',borderRadius:4}}>🔄 乗換</span>)}
                       <div style={{fontSize:13,fontWeight:700,color:'#1C1917'}}>{w.material} → {w.disposalSite}</div>
                     </div>
-                    <div style={{fontSize:10,color:'#999'}}>{w.quantity}{w.unit}　{w.manifestNumber&&w.manifestNumber!=='-'?`マニ:${w.manifestNumber}`:''}{k==='env'&&w.driver?`　運転:${w.driver}`:''}{w.haishiAmount?`　配車:¥${formatCurrency(w.haishiAmount)}`:((k==='env'||k==='ext')&&!isHaishiOverrideItem(w)&&(w.haishiShift||(k==='ext'&&extManifestKey(w)&&wasteItems.slice(0,i).some(x=>detectKind(x)==='ext'&&extManifestKey(x)===extManifestKey(w))))?'　配車費計上済み':'')}{w.workerVType?`　車両:${w.workerVType}${w.workerVNumber?'/'+w.workerVNumber:''}${w.isSwap&&!hasEarlierSameVehicle(wasteItems, w, i)?' (乗換)':''}`:''}</div>
+                    <div style={{fontSize:10,color:'#999'}}>{wasteRowMissingM3(w) ? <>{w.quantity}{w.unit}・<span style={{color:'#B45309',fontWeight:700}}>㎥なし</span></> : wasteListQtyText(w)}　{w.manifestNumber&&w.manifestNumber!=='-'?`マニ:${w.manifestNumber}`:''}{k==='env'&&w.driver?`　運転:${w.driver}`:''}{w.haishiAmount?`　配車:¥${formatCurrency(w.haishiAmount)}`:((k==='env'||k==='ext')&&!isHaishiOverrideItem(w)&&(w.haishiShift||(k==='ext'&&extManifestKey(w)&&wasteItems.slice(0,i).some(x=>detectKind(x)==='ext'&&extManifestKey(x)===extManifestKey(w))))?'　配車費計上済み':'')}{w.workerVType?`　車両:${w.workerVType}${w.workerVNumber?'/'+w.workerVNumber:''}${w.isSwap&&!hasEarlierSameVehicle(wasteItems, w, i)?' (乗換)':''}`:''}</div>
                   </div>
                   {editingWasteIdx===i
                     ? <span style={{fontSize:9,background:'rgba(245,158,11,0.2)',color:'#B45309',border:'1px solid rgba(245,158,11,0.4)',borderRadius:4,padding:'2px 7px',flexShrink:0,fontWeight:700}}>編集中</span>
@@ -6867,13 +6921,6 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
               {!isTool && (<>
               {renderWasteMainFields({ isRev, accentDark, inputBorder })}
               {!isRev && renderWasteManifestField(inputBorder)}
-              {isRev && (
-                <div style={{marginBottom:10}}>
-                  <label style={{...inpLbl,color:'#22D3EE',fontWeight:700}}>㎥換算 <span style={{color:'rgba(255,255,255,0.4)',fontWeight:400,fontSize:'9px'}}>(任意・後日入力可)</span></label>
-                  <input type="number" step="0.1" value={wasteForm.volumeM3||''} onChange={e=>setWasteForm({...wasteForm,volumeM3:e.target.value})} placeholder="例）2.5" style={{...inpTxt,border:'1px solid #06B6D4',color:'#22D3EE',fontWeight:500}} />
-                  <div style={{fontSize:9,color:'rgba(255,255,255,0.4)',marginTop:4,lineHeight:1.4}}>kg入力後に後日㎥数値を追加すれば、PDFで「kg/㎥」併記され、㎥合計に加算されます</div>
-                </div>
-              )}
               </>)}
               {isTool && (
                 <div style={{padding:'10px 14px',background:'rgba(129,140,248,0.1)',border:'1px solid rgba(129,140,248,0.3)',borderRadius:10,display:'flex',alignItems:'center',gap:10,marginBottom:12}}>
@@ -6976,11 +7023,11 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
               {editingWasteIdx !== null ? (
                 <div style={{display:'flex',gap:6}}>
                   <button onClick={handleAddByTab} disabled={!((wasteForm.type&&wasteForm.disposal&&wasteForm.qty) || wasteForm.workerVType)}
-                    style={{flex:2,padding:'11px',background:accentDark,border:'none',borderRadius:9,color:'#fff',fontSize:13,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>✓ この内容で上書き</button>
+                    id="waste-overwrite" style={{flex:2,padding:'11px',background:accentDark,border:'none',borderRadius:9,color:'#fff',fontSize:13,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>{m3Warned ? '✓ ㎥なしで上書き' : '✓ この内容で上書き'}</button>
                   <button onClick={cancelEdit} style={{flex:1,padding:'11px',background:'rgba(255,255,255,0.08)',border:'1px solid rgba(255,255,255,0.12)',borderRadius:9,color:'#aaa',fontSize:13,fontWeight:600,cursor:'pointer',fontFamily:'inherit'}}>キャンセル</button>
                 </div>
               ) : (
-                <AddBtn onClick={handleAddByTab} disabled={!((wasteForm.type&&wasteForm.disposal&&wasteForm.qty) || (wasteForm.workerVType && !isCarriedOnlyWasteForm(wasteForm)))} pulse={!!((wasteForm.type&&wasteForm.disposal&&wasteForm.qty) || (wasteForm.workerVType && !isCarriedOnlyWasteForm(wasteForm)))} />
+                <AddBtn id="waste-add" label={m3Warned ? '㎥なしで追加する' : undefined} onClick={handleAddByTab} disabled={!((wasteForm.type&&wasteForm.disposal&&wasteForm.qty) || (wasteForm.workerVType && !isCarriedOnlyWasteForm(wasteForm)))} pulse={!!((wasteForm.type&&wasteForm.disposal&&wasteForm.qty) || (wasteForm.workerVType && !isCarriedOnlyWasteForm(wasteForm)))} />
               )}
             </div>
             );
@@ -7020,13 +7067,6 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
               {/* 産廃情報 */}
               {renderWasteMainFields({ isRev, accentDark, inputBorder })}
               {!isRev && renderWasteManifestField(inputBorder)}
-              {isRev && (
-                <div style={{marginBottom:10}}>
-                  <label style={{...inpLbl,color:'#22D3EE',fontWeight:700}}>㎥換算 <span style={{color:'rgba(255,255,255,0.4)',fontWeight:400,fontSize:'9px'}}>(任意・後日入力可)</span></label>
-                  <input type="number" step="0.1" value={wasteForm.volumeM3||''} onChange={e=>setWasteForm({...wasteForm,volumeM3:e.target.value})} placeholder="例）2.5" style={{...inpTxt,border:'1px solid #06B6D4',color:'#22D3EE',fontWeight:500}} />
-                  <div style={{fontSize:9,color:'rgba(255,255,255,0.4)',marginTop:4,lineHeight:1.4}}>kg入力後に後日㎥数値を追加すれば、PDFで「kg/㎥」併記され、㎥合計に加算されます</div>
-                </div>
-              )}
 
               {/* 運転者 (環境課フルネームチップ) */}
               <label style={{...inpLbl,marginBottom:6}}>運転者 <span style={{color:'#f87171'}}>*</span></label>
@@ -7117,11 +7157,11 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
                 return editingWasteIdx !== null ? (
                   <div style={{display:'flex',gap:6}}>
                     <button onClick={handleAddByTab} disabled={!isFormValid}
-                      style={{flex:2,padding:'11px',background:accentDark,border:'none',borderRadius:9,color:'#fff',fontSize:13,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>✓ この内容で上書き</button>
+                      id="waste-overwrite" style={{flex:2,padding:'11px',background:accentDark,border:'none',borderRadius:9,color:'#fff',fontSize:13,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>{m3Warned ? '✓ ㎥なしで上書き' : '✓ この内容で上書き'}</button>
                     <button onClick={cancelEdit} style={{flex:1,padding:'11px',background:'rgba(255,255,255,0.08)',border:'1px solid rgba(255,255,255,0.12)',borderRadius:9,color:'#aaa',fontSize:13,fontWeight:600,cursor:'pointer',fontFamily:'inherit'}}>キャンセル</button>
                   </div>
                 ) : (
-                  <AddBtn onClick={handleAddByTab} disabled={!isFormValid} pulse={isFormValid} />
+                  <AddBtn id="waste-add" label={m3Warned ? '㎥なしで追加する' : undefined} onClick={handleAddByTab} disabled={!isFormValid} pulse={isFormValid} />
                 );
               })()}
             </div>
@@ -7164,13 +7204,6 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
               {/* 産廃情報 */}
               {renderWasteMainFields({ isRev, accentDark, inputBorder })}
               {!isRev && renderWasteManifestField(inputBorder)}
-              {isRev && (
-                <div style={{marginBottom:10}}>
-                  <label style={{...inpLbl,color:'#22D3EE',fontWeight:700}}>㎥換算 <span style={{color:'rgba(255,255,255,0.4)',fontWeight:400,fontSize:'9px'}}>(任意・後日入力可)</span></label>
-                  <input type="number" step="0.1" value={wasteForm.volumeM3||''} onChange={e=>setWasteForm({...wasteForm,volumeM3:e.target.value})} placeholder="例）2.5" style={{...inpTxt,border:'1px solid #06B6D4',color:'#22D3EE',fontWeight:500}} />
-                  <div style={{fontSize:9,color:'rgba(255,255,255,0.4)',marginTop:4,lineHeight:1.4}}>kg入力後に後日㎥数値を追加すれば、PDFで「kg/㎥」併記され、㎥合計に加算されます</div>
-                </div>
-              )}
 
               {/* シフト */}
               <label style={{...inpLbl,marginBottom:6}}>シフト <span style={{color:'#f87171'}}>*</span> <span style={{color:'rgba(255,255,255,0.3)',fontWeight:400,fontSize:'9px'}}>※例外時は下のチェック</span></label>
@@ -7266,11 +7299,11 @@ function ReportInputPage({ onSave, onNavigate, projectInfo, onReleaseLock, editR
                 return editingWasteIdx !== null ? (
                   <div style={{display:'flex',gap:6}}>
                     <button onClick={handleAddByTab} disabled={!isFormValid}
-                      style={{flex:2,padding:'11px',background:accentDark,border:'none',borderRadius:9,color:'#fff',fontSize:13,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>✓ この内容で上書き</button>
+                      id="waste-overwrite" style={{flex:2,padding:'11px',background:accentDark,border:'none',borderRadius:9,color:'#fff',fontSize:13,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>{m3Warned ? '✓ ㎥なしで上書き' : '✓ この内容で上書き'}</button>
                     <button onClick={cancelEdit} style={{flex:1,padding:'11px',background:'rgba(255,255,255,0.08)',border:'1px solid rgba(255,255,255,0.12)',borderRadius:9,color:'#aaa',fontSize:13,fontWeight:600,cursor:'pointer',fontFamily:'inherit'}}>キャンセル</button>
                   </div>
                 ) : (
-                  <AddBtn onClick={handleAddByTab} disabled={!isFormValid} pulse={isFormValid} />
+                  <AddBtn id="waste-add" label={m3Warned ? '㎥なしで追加する' : undefined} onClick={handleAddByTab} disabled={!isFormValid} pulse={isFormValid} />
                 );
               })()}
             </div>
@@ -9661,7 +9694,7 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
 
                 // 行データ統合：自社人工、外注、車両、重機、産廃を行単位で対応
                 // 環境課配車行は (運転者) + 車両 + その産廃 を同じ行に
-                const envWorkerRows = envWaste.map(w=>({ name:`(${w.driver})/${w.haishiShift==='night'?'夜間':'昼間'}`, amount:0, isEnv:true, vType:w.vType||'', vNumber:w.vNumber||'', haishiShift:w.haishiShift, waste:{ material:w.material, quantity:w.quantity, unit:w.unit, amount:w.amount, disposalSite:w.disposalSite, manifestNumber:w.manifestNumber||'', envDriver:w.driver, extHaisha:false, vType:w.vType||'', vNumber:w.vNumber||'', isScrap: isScrap(w) } }));
+                const envWorkerRows = envWaste.map(w=>({ name:`(${w.driver})/${w.haishiShift==='night'?'夜間':'昼間'}`, amount:0, isEnv:true, vType:w.vType||'', vNumber:w.vNumber||'', haishiShift:w.haishiShift, waste:{ material:w.material, quantity:w.quantity, unit:w.unit, volumeM3:w.volumeM3||null, amount:w.amount, disposalSite:w.disposalSite, manifestNumber:w.manifestNumber||'', envDriver:w.driver, extHaisha:false, vType:w.vType||'', vNumber:w.vNumber||'', isScrap: isScrap(w) } }));
                 // ワイエム配車産廃行
                 // ★修正: 以前は subIdx で直接引いていたため、自社運搬の産廃行と行位置が衝突し
                 //   同じ日の自社運搬の産廃が1件消える不具合があった。
@@ -9670,7 +9703,7 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
                 // 通常産廃＋スクラップ
                 const rawNormWasteRows = [...normWaste.map((w, _wIdx)=>{
                   const origIdx = waste.indexOf(w);
-                  return { material:w.material, quantity:w.quantity, unit:w.unit, amount:w.amount, disposalSite:w.disposalSite, manifestNumber:w.manifestNumber||'', envDriver:'', extHaisha:false, vType:'', vNumber:'', workerName:w.workerName||'', workerVType:w.workerVType||'', workerVNumber:w.workerVNumber||'', isSwap: swapMap.get(`waste:${origIdx}`)||false, isOutsource: w.isOutsource === true, isToolVehicle: w.isToolVehicle === true || w.kind === 'tool' };
+                  return { material:w.material, quantity:w.quantity, unit:w.unit, volumeM3:w.volumeM3||null, amount:w.amount, disposalSite:w.disposalSite, manifestNumber:w.manifestNumber||'', envDriver:'', extHaisha:false, vType:'', vNumber:'', workerName:w.workerName||'', workerVType:w.workerVType||'', workerVNumber:w.workerVNumber||'', isSwap: swapMap.get(`waste:${origIdx}`)||false, isOutsource: w.isOutsource === true, isToolVehicle: w.isToolVehicle === true || w.kind === 'tool' };
                 }), ...scrapRows];
                 // ★ 担当者(workerName)ごとにグループ化して並び替え
                 //   workersの登場順に従って、同じ担当者の産廃・スクラップを連続して並べる
@@ -9919,7 +9952,7 @@ function ReportPDFPage({ report, projectInfo: propProjectInfo, onNavigate }) {
                           const isScrapRow = w && !isToolRow && ((w.amount||0) < 0 || w.isScrap === true || (w.manifestNumber==='-' && w.material !== '道具車'));
                           return (<>
                             <td className="text-[8px]">{w?.material||''}</td>
-                            <td className="text-right text-[8px]" style={{whiteSpace:'nowrap'}}>{isToolRow ? '' : (w ? (w.volumeM3 ? `${w.quantity}${w.unit}/${w.volumeM3}㎥` : `${w.quantity}${w.unit}`) : '')}</td>
+                            <td className="text-right text-[8px]" style={{whiteSpace:'nowrap'}}>{isToolRow ? '' : (w ? ((w.volumeM3 && !isM3Unit(w.unit)) ? `${w.quantity}${w.unit}/${w.volumeM3}㎥` : `${w.quantity}${w.unit}`) : '')}</td>
                             <td className="text-right text-[8px]" style={isScrapRow?{color:'#ef4444',fontWeight:700}:{}}>{isToolRow ? '' : (w?`¥${formatCurrency(Math.abs(w.amount||0))}`:'')}</td>
                             <td className="text-right text-[8px]" style={isScrapRow?{color:'#ef4444'}:{}}>{isToolRow ? '' : (w?.disposalSite||'')}</td>
                             <td className="text-right text-[8px]" style={isScrapRow?{color:'#ef4444',fontWeight:700}:{}}>{isToolRow ? '' : (isScrapRow?'スクラップ':(w?.manifestNumber||''))}</td>

@@ -7,20 +7,26 @@ import NOTICES from './notices';
 
 
 // ========== Supabase設定 ==========
+const SB_URL = 'https://ruomhthswdxylopkhmnh.supabase.co';
+// アプリの鍵（Supabase › Settings › API Keys の Publishable key「default」）。Supabase への接続はすべてこの鍵を使う
+// ・送るのは apikey ヘッダーだけ。Authorization: Bearer には入れない（入れなければ Supabase が anon として扱う）
+// ・Authorization: Bearer に入れるのは、管理者ログインの利用者のトークンだけ（adminAuth・adminRest）
+const SB_KEY = 'sb_publishable_mQTjQsIj8ljRtZ1eqSNYdQ_pEPBzm85';
+
 // ★ Storage アップロード
 async function uploadPhoto(file, siteName, date) {
   const ext = file.name.split('.').pop();
   const path = `${siteName}/${date}/${Date.now()}_${Math.random().toString(36).slice(2)}.${ext}`;
-  const res = await fetch(`https://ruomhthswdxylopkhmnh.supabase.co/storage/v1/object/report-photos/${encodeURIComponent(path)}`, {
+  const res = await fetch(`${SB_URL}/storage/v1/object/report-photos/${encodeURIComponent(path)}`, {
     method: 'POST',
     headers: {
-      'Authorization': `Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1b21odGhzd2R4eWxvcGtobW5oIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE5MzQ1NjMsImV4cCI6MjA4NzUxMDU2M30.kH60ggCa7t_M7iJQbTpgJOgUUEl_rMQZM5e6Mob6hEE`,
+      'apikey': SB_KEY,
       'Content-Type': file.type,
     },
     body: file,
   });
   if (!res.ok) throw new Error('Upload failed: ' + res.status);
-  return `https://ruomhthswdxylopkhmnh.supabase.co/storage/v1/object/public/report-photos/${encodeURIComponent(path)}`;
+  return `${SB_URL}/storage/v1/object/public/report-photos/${encodeURIComponent(path)}`;
 }
 
 // Supabase の応答を読み、失敗なら Supabase のエラー文で Error を投げる
@@ -38,12 +44,9 @@ async function parseResponseOrThrow(res, label) {
 }
 
 function sb(table) {
-  const _url = 'https://ruomhthswdxylopkhmnh.supabase.co';
-  const _key = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1b21odGhzd2R4eWxvcGtobW5oIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE5MzQ1NjMsImV4cCI6MjA4NzUxMDU2M30.kH60ggCa7t_M7iJQbTpgJOgUUEl_rMQZM5e6Mob6hEE';
-  const base = _url + '/rest/v1/' + table;
+  const base = SB_URL + '/rest/v1/' + table;
   const h = {
-    'apikey': _key,
-    'Authorization': 'Bearer ' + _key,
+    'apikey': SB_KEY,
     'Content-Type': 'application/json',
     'Prefer': 'return=representation'
   };
@@ -89,10 +92,8 @@ function sb(table) {
 // 管理者ページだけが使う、職長側とは別の接続。
 // ・ログインは Supabase に登録したユーザー（メールとパスワード）。管理者の印（app_metadata の role = 'admin'）が付いたユーザーだけ入れる
 // ・ログインの記録は、職長側とは別の場所（localStorage の wac_admin_session）に置く。ブラウザを閉じても残る
-// ・この接続のトークンを使うのは adminRest だけ。上の sb()（案件・日報など）は、管理者ログイン中でもアプリの鍵（anon）のまま
+// ・この接続のトークンを使うのは adminRest だけ。上の sb()（案件・日報など）は、管理者ログイン中でもアプリの鍵（SB_KEY。DBでは anon）のまま
 // ・販管費（sga_expenses）と月の確定（monthly_closings）は、DBの決まり（RLS）で管理者の印が付いたユーザーしか読み書きできない
-const SB_URL = 'https://ruomhthswdxylopkhmnh.supabase.co';
-const SB_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1b21odGhzd2R4eWxvcGtobW5oIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE5MzQ1NjMsImV4cCI6MjA4NzUxMDU2M30.kH60ggCa7t_M7iJQbTpgJOgUUEl_rMQZM5e6Mob6hEE';
 const ADMIN_SESSION_KEY = 'wac_admin_session';
 // ログインが切れた・印が無いなど、ログインし直しが要るときのエラー
 class AdminAuthError extends Error {}
@@ -124,7 +125,7 @@ const adminAuth = (() => {
     try {
       res = await fetch(`${SB_URL}/auth/v1/${path}`, {
         method: 'POST',
-        headers: { apikey: SB_ANON_KEY, 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        headers: { apikey: SB_KEY, 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify(body || {}),
       });
     } catch { throw new Error('通信できませんでした。インターネットにつながっているか確かめてください'); }
@@ -188,7 +189,7 @@ async function adminRest(table, { method = 'GET', query = '', body, prefer } = {
   try {
     res = await fetch(`${SB_URL}/rest/v1/${table}${query ? `?${query}` : ''}`, {
       method,
-      headers: { apikey: SB_ANON_KEY, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(prefer ? { Prefer: prefer } : {}) },
+      headers: { apikey: SB_KEY, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(prefer ? { Prefer: prefer } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch { throw new Error('通信できませんでした。インターネットにつながっているか確かめてください'); }
@@ -11866,21 +11867,17 @@ function ChatPage({ sites, currentUser, selectedSite, onSelectSite, onNavigate }
       const ext = file.name.split('.').pop() || 'jpg';
       const filename = `${activeSite}_${timestamp}_${Math.random().toString(36).slice(2,8)}.${ext}`;
       
-      const _url = 'https://ruomhthswdxylopkhmnh.supabase.co';
-      const _key = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1b21odGhzd2R4eWxvcGtobW5oIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE5MzQ1NjMsImV4cCI6MjA4NzUxMDU2M30.kH60ggCa7t_M7iJQbTpgJOgUUEl_rMQZM5e6Mob6hEE';
-      
-      const uploadRes = await fetch(`${_url}/storage/v1/object/chat-images/${encodeURIComponent(filename)}`, {
+      const uploadRes = await fetch(`${SB_URL}/storage/v1/object/chat-images/${encodeURIComponent(filename)}`, {
         method: 'POST',
         headers: {
-          'apikey': _key,
-          'Authorization': 'Bearer ' + _key,
+          'apikey': SB_KEY,
           'Content-Type': file.type
         },
         body: file
       });
       if (!uploadRes.ok) throw new Error('upload failed');
       
-      const imageUrl = `${_url}/storage/v1/object/public/chat-images/${encodeURIComponent(filename)}`;
+      const imageUrl = `${SB_URL}/storage/v1/object/public/chat-images/${encodeURIComponent(filename)}`;
       const result = await sb('site_messages').insert({
         site_name: activeSite,
         user_id: userId,
@@ -11907,9 +11904,7 @@ function ChatPage({ sites, currentUser, selectedSite, onSelectSite, onNavigate }
   // Supabase Realtime: 他の人の投稿を受信
   useEffect(() => {
     if (view !== 'chat' || !activeSite) return;
-    const _url = 'https://ruomhthswdxylopkhmnh.supabase.co';
-    const _key = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1b21odGhzd2R4eWxvcGtobW5oIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE5MzQ1NjMsImV4cCI6MjA4NzUxMDU2M30.kH60ggCa7t_M7iJQbTpgJOgUUEl_rMQZM5e6Mob6hEE';
-    const wsUrl = _url.replace('https://', 'wss://') + '/realtime/v1/websocket?apikey=' + _key + '&vsn=1.0.0';
+    const wsUrl = SB_URL.replace('https://', 'wss://') + '/realtime/v1/websocket?apikey=' + encodeURIComponent(SB_KEY) + '&vsn=1.0.0';
     let ws;
     let pingInterval;
     try {
